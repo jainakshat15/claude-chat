@@ -38,6 +38,7 @@ pub struct App {
     pub hub: Arc<Hub>,
     /// Open streams per client address.
     pub addresses: Arc<Hub>,
+    pub logins: Arc<crate::admin::Logins>,
     pub stop: CancellationToken,
 }
 
@@ -60,11 +61,12 @@ pub fn router(app: App) -> Router {
         .route("/v1/ack", post(ack))
         .route("/v1/stream", get(stream))
         .layer(DefaultBodyLimit::max(64 * 1024))
-        .layer(middleware::from_fn(auth))
+        .layer(middleware::from_fn_with_state(app.clone(), auth))
         // The second path forgives a server address entered with a trailing slash.
         .route_service("//mcp", mcp.clone())
         .route_service("/mcp", mcp)
         .route("/healthz", get(health))
+        .merge(crate::admin::router(&app))
         .with_state(app)
 }
 
@@ -105,19 +107,32 @@ pub fn base_url(configured: &str, h: &HeaderMap) -> String {
 #[derive(Clone)]
 struct Install(String);
 
-async fn auth(mut req: Request, next: Next) -> Response {
+/// The person whose key came with the request; empty without one.
+#[derive(Clone)]
+struct Person(String);
+
+async fn auth(State(app): State<App>, mut req: Request, next: Next) -> Response {
     let key = bearer(req.headers()).and_then(|t| t.strip_prefix("sb_"));
     match key.filter(|k| k.len() == 64 && k.chars().all(|c| c.is_ascii_hexdigit())) {
         Some(k) => {
             let id = sha(k)[..24].to_string();
+            let person = match req.headers().get("x-switchboard-person").and_then(|v| v.to_str().ok()).map(str::trim) {
+                None | Some("") => String::new(),
+                // An unknown key becomes a person who does not exist, which `allowed` refuses.
+                Some(k) => app.store.person_by_key(k).unwrap_or_else(|| "unknown".into()),
+            };
+            if let Err(e) = app.store.allowed(&person, &id) {
+                return (StatusCode::FORBIDDEN, Json(json!({"error":e.to_string()}))).into_response();
+            }
             req.extensions_mut().insert(Install(id));
+            req.extensions_mut().insert(Person(person));
             next.run(req).await
         }
         None => (StatusCode::UNAUTHORIZED, Json(json!({"error":"missing or malformed install key"}))).into_response(),
     }
 }
 
-fn fail(e: Error) -> Response {
+pub fn fail(e: Error) -> Response {
     match e {
         Error::User(m) => (StatusCode::BAD_REQUEST, Json(json!({ "error": m }))).into_response(),
         Error::Redis(r) => {
@@ -156,9 +171,9 @@ struct Hook {
     seen: u64,
 }
 
-async fn hook(State(app): State<App>, axum::Extension(Install(machine)): axum::Extension<Install>, headers: HeaderMap, Json(h): Json<Hook>) -> Response {
+async fn hook(State(app): State<App>, axum::Extension(Install(machine)): axum::Extension<Install>, axum::Extension(Person(person)): axum::Extension<Person>, headers: HeaderMap, Json(h): Json<Hook>) -> Response {
     // Runs to the end even if the client hangs up, so memory and Redis never disagree.
-    let done = tokio::spawn(async move { handle_hook(&app, &machine, &client_ip(&headers), h).await }).await;
+    let done = tokio::spawn(async move { handle_hook(&app, &machine, &person, &client_ip(&headers), h).await }).await;
     match done.unwrap_or_else(|_| Err(Error::User("internal error".into()))) {
         Ok(v) => Json(v).into_response(),
         Err(e) => fail(e),
@@ -169,7 +184,7 @@ fn clip(s: &str, n: usize) -> String {
     s.chars().filter(|c| !c.is_control()).take(n).collect()
 }
 
-async fn handle_hook(app: &App, machine: &str, ip: &str, h: Hook) -> Result<Value, Error> {
+async fn handle_hook(app: &App, machine: &str, person: &str, ip: &str, h: Hook) -> Result<Value, Error> {
     let st = &app.store;
     if !valid_sid(&h.session_id) || !(h.previous.is_empty() || valid_sid(&h.previous)) {
         return crate::store::user("invalid session id");
@@ -194,6 +209,9 @@ async fn handle_hook(app: &App, machine: &str, ip: &str, h: Hook) -> Result<Valu
         st.ack(&me.id, h.seen, &[]).await?;
     }
     let mut f = vec![];
+    if me.get("person") != person {
+        f.push(("person", person.to_string()));
+    }
     if create || h.event == "SessionStart" {
         for (k, v) in [("repo", &h.repo), ("branch", &h.branch)] {
             if !v.is_empty() {
@@ -367,6 +385,8 @@ impl Live {
             match self.wake().await {
                 Ok(Some(e)) => return Some(e),
                 Ok(None) => {}
+                // No longer welcome here. The next connection attempt is told why.
+                Err(Error::User(_)) => return None,
                 Err(e) => tracing::warn!(error = %e, "wake check failed"),
             }
             let tick = tokio::time::sleep(Duration::from_secs(15));
@@ -390,6 +410,7 @@ impl Live {
     async fn wake(&mut self) -> Result<Option<Event>, Error> {
         let st = &self.app.store;
         let Some((me, _)) = st.register(&self.machine, &self.sid, "", "x", false).await? else { return Ok(None) };
+        st.allowed(me.get("person"), &self.machine)?;
         self.seat.sit(&me.id);
         let p = st.pending(&me.id).await?;
         let Some(first) = p.first else { return Ok(None) };

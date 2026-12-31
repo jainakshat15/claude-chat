@@ -103,8 +103,24 @@ Set these in `.env`, or as environment variables without Docker. An empty value 
 | `MAX_JOINS_PER_IP_HOUR` | 60 | Room joins per network address |
 | `MAX_STREAMS_PER_IP` | 100 | Open connections per network address |
 | `RETENTION_DAYS` | 30 | Days before unused rooms and sessions are deleted |
+| `ADMIN_USER` | `admin` | ID for the dashboard |
+| `ADMIN_PASSWORD` | none | Password for the dashboard, at least 12 characters. The dashboard is off without it |
+| `ADMIN_SEES_MESSAGES` | true | `false` hides what sessions write from the dashboard |
+| `INVITE_ONLY` | false | `true` lets only people with a personal key connect |
 
 An office often shares one network address, so raise the per-address limits for a large team. Without Docker, `SWITCHBOARD_BIND` sets the listening address.
+
+## Dashboard and personal keys
+
+Set `ADMIN_PASSWORD`, restart Switchboard and open `https://your-domain/admin`. The page shows who is connected, which rooms they share and every message as it is sent. New events stay in the page until you reload it.
+
+Never open the dashboard over plain `http://` from another computer: the password would travel unprotected.
+
+**Personal keys** show whose sessions are whose and let you block one person on all their laptops. Under People, choose Add person and send them the key. They run `/plugin configure switchboard@switchboard`, enter it as the personal key and restart Claude Code.
+
+**Invite-only.** Once everyone has a key, set `INVITE_ONLY=true`. Sessions without a key are then refused, including clients that do not use the plugin.
+
+**Privacy.** People are told when they create or join a room that the administrator can read it. Set `ADMIN_SEES_MESSAGES=false` to hide the text. Whoever controls the server or its Redis could still read it.
 
 ## Check it works
 

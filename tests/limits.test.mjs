@@ -32,6 +32,7 @@ test('fifty live streams stay open together', async () => {
 });
 test('a Redis outage gives clear errors, then recovers with data intact', { skip: !process.env.TEST_REDIS_CONTAINER }, async () => {
   const c = process.env.TEST_REDIS_CONTAINER; const d = (...a) => spawnSync('docker', [...a, c]);
+  spawnSync('docker', ['exec', c, 'redis-cli', 'flushall']); // Names left by an earlier run would be taken.
   const o = await start({ port: 18113, redis: process.env.TEST_REDIS2 });
   try {
     const T = o.token(); const p = await register(o, T, 'pp'); await room(o, p, 'pair', await register(o, T, 'qq')); await call(o, T, 'send_message', { session: p, to: 'qq', body: 'durable' });

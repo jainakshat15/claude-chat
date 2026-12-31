@@ -26,6 +26,12 @@ pub struct Config {
     pub streams_per_ip: usize,
     /// Idle rooms, history and sessions disappear after this many days.
     pub retention_days: u64,
+    /// The dashboard at /admin is off while the password is empty.
+    pub admin_user: String,
+    pub admin_password: String,
+    pub admin_sees_messages: bool,
+    /// Only people with a personal key may connect.
+    pub invite_only: bool,
 }
 
 fn var<T: FromStr>(name: &str, default: T) -> anyhow::Result<T> {
@@ -56,6 +62,10 @@ impl Config {
             joins_per_ip_hour: var("MAX_JOINS_PER_IP_HOUR", 60)?,
             streams_per_ip: var("MAX_STREAMS_PER_IP", 100)?,
             retention_days: var("RETENTION_DAYS", 30)?,
+            admin_user: var("ADMIN_USER", "admin".to_string())?,
+            admin_password: var("ADMIN_PASSWORD", String::new())?,
+            admin_sees_messages: var("ADMIN_SEES_MESSAGES", true)?,
+            invite_only: var("INVITE_ONLY", false)?,
         };
         anyhow::ensure!(c.inbox_cap > 0 && c.log_cap > 0 && c.retention_days > 0, "limits must be above zero");
         // Hook text is capped at 10,000 characters by Claude Code; one message must always fit.
@@ -63,6 +73,11 @@ impl Config {
             (1..=8000).contains(&c.max_body_chars),
             "MAX_MESSAGE_CHARS must be between 1 and 8000"
         );
+        anyhow::ensure!(
+            c.admin_password.is_empty() || c.admin_password.len() >= 12,
+            "ADMIN_PASSWORD must have at least 12 characters"
+        );
+        anyhow::ensure!(!c.invite_only || !c.admin_password.is_empty(), "INVITE_ONLY needs ADMIN_PASSWORD, because keys are made in the dashboard");
         anyhow::ensure!(
             c.public_url.is_empty() || c.public_url.starts_with("https://") || c.public_url.starts_with("http://"),
             "PUBLIC_URL must start with https:// or http://"

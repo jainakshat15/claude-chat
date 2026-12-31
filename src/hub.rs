@@ -12,6 +12,9 @@ impl Hub {
     pub fn connected(&self, id: &str) -> bool {
         self.map().contains_key(id)
     }
+    pub fn ids(&self) -> Vec<String> {
+        self.map().keys().cloned().collect()
+    }
     pub fn count(&self, id: &str) -> usize {
         self.map().get(id).copied().unwrap_or(0)
     }

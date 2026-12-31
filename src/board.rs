@@ -142,6 +142,24 @@ fn docs(m: &BTreeMap<String, Doc>, mut budget: usize) -> Value {
     }).collect()
 }
 
+/// Everything on a room's board for the dashboard. Session ids are left out: they are credentials.
+pub async fn admin_view(st: &Store, r: &Room) -> Result<Value> {
+    let show = st.cfg.admin_sees_messages;
+    let (mut out, names) = (json!({}), st.names(&r.members).await?);
+    for k in [&CONTEXT, &PADS] {
+        let m: BTreeMap<String, Doc> = st.board(&r.name, k.key).await?.into_iter().filter_map(|(n, v)| Some((n, serde_json::from_str(&v).ok()?))).collect();
+        out[k.key] = m.iter().map(|(n, d)| json!({"name":n,"version":d.version,"by":d.by,"at":d.at,"characters":d.text.chars().count(),"text":if show { d.text.as_str() } else { "" }})).collect();
+    }
+    let all: Todos = st.board(&r.name, TODOS).await?.into_values().filter_map(|v| serde_json::from_str::<Todo>(&v).ok()).map(|t| (t.id, t)).collect();
+    out["todos"] = all.values().map(|t| {
+        let mut v = t.view(&all, &names, true);
+        v["at"] = json!(t.at);
+        if !show { for k in ["title", "details"] { v[k] = json!("") } v["comments"] = json!([]); v["blockers"] = json!([]); }
+        v
+    }).collect();
+    Ok(out)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ReadDoc { session: String, room: String, name: Option<String> }

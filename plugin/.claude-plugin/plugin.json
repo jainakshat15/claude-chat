@@ -1,6 +1,6 @@
 {
   "name": "switchboard",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "description": "Rooms and direct messages between Claude Code sessions on different machines",
   "userConfig": {
     "server_url": {
@@ -13,6 +13,12 @@
       "type": "string",
       "title": "Your name or laptop",
       "description": "Shown to people who share a room with you. Defaults to this computer's name",
+      "required": false
+    },
+    "person_key": {
+      "type": "string",
+      "title": "Personal key",
+      "description": "Starts with sbk_. Only needed if the server's administrator gave you one",
       "required": false
     }
   },

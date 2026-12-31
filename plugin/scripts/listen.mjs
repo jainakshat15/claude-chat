@@ -14,7 +14,7 @@ const asHook = process.argv[3] === '--hook';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const settings = () => read(p.session) ?? {};
 // Changes after /clear, an in-app resume, or new plugin settings.
-const identity = (c) => `${c.sid}|${c.url}|${c.token}`;
+const identity = (c) => `${c.sid}|${c.url}|${c.token}|${c.person ?? ''}`;
 
 // Exit with the session, even if Claude Code is killed and cannot stop this process.
 process.stdout.on('error', () => process.exit(0));
@@ -69,7 +69,7 @@ const listen = async (cfg) => {
   }, 2000);
   try {
     const r = await fetch(`${cleanUrl(cfg.url)}/v1/stream?session_id=${encodeURIComponent(cfg.sid)}`, {
-      headers: { authorization: `Bearer ${cfg.token}`, accept: 'text/event-stream', ...(last && { 'last-event-id': last }) },
+      headers: { authorization: `Bearer ${cfg.token}`, accept: 'text/event-stream', ...(cfg.person && { 'x-switchboard-person': cfg.person }), ...(last && { 'last-event-id': last }) },
       signal: abort.signal,
       redirect: 'error',
     });

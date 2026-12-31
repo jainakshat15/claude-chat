@@ -211,6 +211,7 @@ impl Tools {
         }
         let f = files(a);
         if !f.is_empty() { v["files"] = json!(f) }
+        if let Some(p) = self.store.person_name(a.get("person")) { v["person"] = json!(p) }
         if a.id == me { v["you"] = json!(true) }
         Ok(v)
     }
@@ -220,6 +221,8 @@ impl Tools {
         match name {
             "register" => {
                 let p: Register = parse(args)?;
+                // Sessions without the plugin have no personal key.
+                st.allowed("", "mcp")?;
                 let base = valid_name("name", &p.name)?;
                 let mut f = vec![];
                 for (k, v, max) in [("working_on", &p.working_on, 1500), ("repo", &p.repo, 200), ("branch", &p.branch, 200)] {
@@ -264,6 +267,7 @@ impl Tools {
                     name = n;
                 }
                 st.set(&me.id, &f).await?;
+                st.emit(|| json!({"t":"changed","what":"updated its status","by_id":crate::admin::public_id(&me.id)}));
                 let mut warn = vec![];
                 if !mine.is_empty() && !me.get("repo").is_empty() {
                     for a in st.roommates(&me.id).await? {
@@ -317,7 +321,9 @@ impl Tools {
                 let topic = one_line("topic", &p.topic, 300)?;
                 st.ip_limit("rooms", ip, st.cfg.rooms_per_ip_hour).await?;
                 let (room, token) = st.create_room(&me.id, &name, &topic).await?;
-                Ok(self.share(base, &room, &token))
+                let mut v = self.share(base, &room, &token);
+                if let Some(p) = self.privacy() { v["privacy"] = json!(p) }
+                Ok(v)
             }
             "join_room" => {
                 let p: JoinRoom = parse(args)?;
@@ -327,6 +333,7 @@ impl Tools {
                 let r = st.member_room(&me.id, &name).await?;
                 let mut v = self.overview(&me, &r).await?;
                 v["newly_joined"] = json!(new);
+                if let Some(p) = self.privacy() { v["privacy"] = json!(p) }
                 v["next"] = json!("Tell your user what the room is about. Then set_status with what this session is doing, and claim_todo before starting shared work.");
                 Ok(v)
             }
@@ -412,6 +419,12 @@ impl Tools {
         }
     }
 
+    /// Told to everyone who creates or joins a room on a server whose administrator can read along.
+    fn privacy(&self) -> Option<&'static str> {
+        let c = &self.store.cfg;
+        (!c.admin_password.is_empty() && c.admin_sees_messages).then_some("The administrator of this server can read everything in its rooms. Tell your user once.")
+    }
+
     /// What a user needs to bring someone into a room.
     fn share(&self, base: &str, room: &str, token: &str) -> Value {
         json!({"room":room,"token":token,
@@ -421,6 +434,7 @@ impl Tools {
 
     pub async fn me(&self, session: &str) -> Result<Agent> {
         let a = self.store.by_handle(session.trim()).await?;
+        self.store.allowed(a.get("person"), a.get("machine"))?;
         self.store.touch(&a).await?;
         Ok(a)
     }

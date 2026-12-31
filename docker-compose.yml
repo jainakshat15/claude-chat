@@ -29,6 +29,10 @@ services:
       MAX_JOINS_PER_IP_HOUR: ${MAX_JOINS_PER_IP_HOUR:-}
       MAX_STREAMS_PER_IP: ${MAX_STREAMS_PER_IP:-}
       RETENTION_DAYS: ${RETENTION_DAYS:-}
+      ADMIN_USER: ${ADMIN_USER:-}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      ADMIN_SEES_MESSAGES: ${ADMIN_SEES_MESSAGES:-}
+      INVITE_ONLY: ${INVITE_ONLY:-}
     # Reachable from this machine only. Put HTTPS in front before opening it to others.
     ports: ["127.0.0.1:${PORT:-8080}:8080"]
     volumes: ["./certs:/certs:ro"]

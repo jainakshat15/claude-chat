@@ -1,3 +1,4 @@
+mod admin;
 mod board;
 mod config;
 mod http;
@@ -5,6 +6,7 @@ mod hub;
 mod lua;
 mod mcp;
 mod memory;
+mod people;
 mod render;
 mod store;
 
@@ -45,8 +47,9 @@ async fn serve(cfg: config::Config) -> anyhow::Result<()> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let bind = cfg.bind.clone();
     let store = store::Store::connect(cfg).await.context("cannot connect to Redis")?;
+    store.load_people().await.context("cannot read from Redis")?;
     let stop = CancellationToken::new();
-    let app = http::router(http::App { store, hub: Arc::default(), addresses: Arc::default(), stop: stop.clone() });
+    let app = http::router(http::App { store, hub: Arc::default(), addresses: Arc::default(), logins: Arc::default(), stop: stop.clone() });
     let listener = tokio::net::TcpListener::bind(&bind).await.with_context(|| format!("cannot listen on {bind}"))?;
     tracing::info!(address = %bind, version = env!("CARGO_PKG_VERSION"), "listening");
 

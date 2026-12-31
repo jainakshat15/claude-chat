@@ -5,7 +5,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::broadcast;
 
-use crate::{config::Config, lua, memory::Memory};
+use serde_json::json;
+
+use crate::{admin::public_id, config::Config, lua, memory::Memory};
 
 /// Errors a caller can act on, versus infrastructure failures they cannot.
 #[derive(Debug, thiserror::Error)]
@@ -112,6 +114,9 @@ impl Room {
     pub fn get(&self, k: &str) -> &str {
         self.f.get(k).map(String::as_str).unwrap_or("")
     }
+    pub fn num(&self, k: &str) -> u64 {
+        self.get(k).parse().unwrap_or(0)
+    }
     pub fn token(&self) -> String {
         room_token(&self.name, self.get("secret"))
     }
@@ -122,6 +127,9 @@ pub struct Store {
     con: ConnectionManager,
     pub memory: Arc<Memory>,
     pub cfg: Config,
+    pub people: Arc<std::sync::RwLock<crate::people::People>>,
+    /// What the dashboard shows live.
+    pub events: broadcast::Sender<Arc<str>>,
     /// Announces agent ids whose inbox or state changed, to wake live streams.
     pub changed: broadcast::Sender<String>,
 }
@@ -205,13 +213,20 @@ impl Store {
         if info.lines().any(|l| l.starts_with("maxmemory_policy:") && !l.contains("noeviction")) {
             tracing::warn!("Redis may evict keys when memory is full, which would lose messages; set maxmemory-policy to noeviction");
         }
-        Ok(Self { con, memory: Arc::default(), cfg, changed: broadcast::channel(256).0 })
+        Ok(Self { con, memory: Arc::default(), cfg, changed: broadcast::channel(256).0, people: Arc::default(), events: broadcast::channel(1024).0 })
+    }
+
+    /// Tells open dashboards. Costs nothing while none is open.
+    pub fn emit(&self, f: impl FnOnce() -> serde_json::Value) {
+        if self.events.receiver_count() > 0 {
+            let _ = self.events.send(f().to_string().into());
+        }
     }
 
     /// The connection to use for one command. Redis servers and networks close idle
     /// connections, which only shows when the next command fails. So after a quiet
     /// spell a PING goes first and takes that failure, and reconnects if needed.
-    async fn con(&self) -> ConnectionManager {
+    pub async fn con(&self) -> ConnectionManager {
         if self.memory.quiet_for() >= QUIET {
             for wait in [0, 50, 200, 500, 1000] {
                 tokio::time::sleep(Duration::from_millis(wait)).await;
@@ -302,6 +317,9 @@ impl Store {
             }
         }
         let agent = self.agent(&r[0]).await?.ok_or_else(|| Error::User("session expired; retry".into()))?;
+        if r[1] == "created" {
+            self.emit(|| json!({"t":"changed","what":"connected for the first time","by":agent.name()}));
+        }
         Ok(Some((agent, r[1] == "created")))
     }
 
@@ -369,6 +387,7 @@ impl Store {
     pub async fn rename(&self, id: &str, name: &str) -> Result<bool> {
         let done = self.run::<i64>(lua::RENAME, &[id.into(), name.into(), self.cfg.ttl().to_string()]).await? == 1;
         self.memory.forget_fields(id);
+        if done { self.emit(|| json!({"t":"changed","what":format!("is now called {name}"),"by_id":public_id(id)})) }
         Ok(done)
     }
 
@@ -442,7 +461,10 @@ impl Store {
                 ])
                 .await?;
             match r.as_str() {
-                "ok" => return Ok((room.clone(), room_token(&room, &secret))),
+                "ok" => {
+                    self.emit(|| json!({"t":"changed","what":"created the room","room":room,"by_id":public_id(owner)}));
+                    return Ok((room.clone(), room_token(&room, &secret)));
+                }
                 "exists" => continue,
                 _ => return user("the server has reached its room limit; try again later"),
             }
@@ -461,7 +483,10 @@ impl Store {
             ])
             .await?;
         match r.as_str() {
-            "joined" => Ok((room.into(), true)),
+            "joined" => {
+                self.emit(|| json!({"t":"changed","what":"joined","room":room,"by_id":public_id(id)}));
+                Ok((room.into(), true))
+            }
             "already" => Ok((room.into(), false)),
             "full" => user("that room is full"),
             _ => user("that room token is not valid. It may have been replaced, or the room has expired; ask for a new one"),
@@ -480,6 +505,7 @@ impl Store {
             .srem(format!("sb:room:{name}:members"), id)
             .srem(format!("sb:member_of:{id}"), name).ignore()
             .query_async(&mut self.con().await).await?;
+        if n == 1 { self.emit(|| json!({"t":"changed","what":"left","room":name,"by_id":public_id(id)})) }
         Ok(n == 1)
     }
 
@@ -517,7 +543,9 @@ impl Store {
     }
 
     pub async fn set_room(&self, name: &str, fields: &[(&str, String)]) -> Result<()> {
-        Ok(self.con().await.hset_multiple(format!("sb:room:{name}"), fields).await?)
+        let _: () = self.con().await.hset_multiple(format!("sb:room:{name}"), fields).await?;
+        self.emit(|| json!({"t":"changed","room":name}));
+        Ok(())
     }
 
     // ---- shared context, scratchpads and todos --------------------------------
@@ -553,6 +581,7 @@ impl Store {
             match r.as_str() {
                 "ok" => {
                     self.memory.board_changed();
+                    self.emit(|| json!({"t":"board","room":room,"by_id":public_id(id),"what":if self.cfg.admin_sees_messages { what.as_str() } else { kind }}));
                     return Ok(out);
                 }
                 "full" => return user(format!("this room already has the most it can hold ({max}); delete something first")),
@@ -613,6 +642,13 @@ impl Store {
                     self.memory.forget_inbox(a);
                     let _ = self.changed.send(a.clone());
                 }
+                self.emit(|| {
+                    let mut v = crate::admin::message(self, id, msg);
+                    v["t"] = json!("message");
+                    v["from_id"] = json!(public_id(&from.id));
+                    v["to_ids"] = recipients.iter().map(|r| public_id(r)).collect();
+                    v
+                });
                 Ok(Sent { id, duplicate: false, recipients })
             }
             "duplicate" => Ok(Sent { id, duplicate: true, recipients: vec![] }),
@@ -662,7 +698,9 @@ impl Store {
         let version = self.memory.start_inbox_change(id);
         let r: Vec<String> = self.run(lua::ACK, &args).await?;
         self.memory.finish_inbox_change(id, &Pending::read(&r), version);
-        Ok(r[4].parse().unwrap_or(0))
+        let n = r[4].parse().unwrap_or(0);
+        if n > 0 { self.emit(|| json!({"t":"read","by_id":public_id(id),"through":through,"ids":seqs})) }
+        Ok(n)
     }
 
     pub async fn pending(&self, id: &str) -> Result<Pending> {
@@ -688,6 +726,99 @@ impl Store {
                 serde_json::from_str(&m).ok().map(|msg| Delivered { id: s as u64, msg, redelivered: false })
             })
             .collect())
+    }
+
+    // ---- for the dashboard ----------------------------------------------------
+
+    pub async fn agent_ids(&self) -> Result<Vec<String>> {
+        Ok(self.con().await.zrevrange("sb:agents", 0, 999).await?)
+    }
+
+    /// The most recently active sessions, with when they were last active.
+    pub async fn all_agents(&self, max: isize) -> Result<Vec<(Agent, u64)>> {
+        let ids: Vec<(String, f64)> = self.con().await.zrevrange_withscores("sb:agents", 0, max - 1).await?;
+        let unknown: Vec<_> = ids.iter().filter(|(i, _)| self.memory.fields(i).is_none()).map(|(i, _)| (i, self.memory.fields_version(i))).collect();
+        if !unknown.is_empty() {
+            let mut p = redis::pipe();
+            for (i, _) in &unknown { p.hgetall(format!("sb:agent:{i}")); }
+            let rows: Vec<HashMap<String, String>> = p.query_async(&mut self.con().await).await?;
+            for ((i, version), f) in unknown.iter().zip(&rows) {
+                if !f.is_empty() { self.memory.learn_fields(i, f, *version) }
+            }
+        }
+        let mut out = vec![];
+        for (i, at) in &ids {
+            // Expired sessions are not in memory now, and must not cost a request each.
+            if self.memory.fields(i).is_some() && let Some(a) = self.agent(i).await? {
+                out.push((a, self.memory.last_seen(i).unwrap_or(0).max(*at as u64)));
+            }
+        }
+        Ok(out)
+    }
+
+    /// The most recently active rooms, and the latest messages of the first `with_messages`.
+    pub async fn all_rooms(&self, max: isize, with_messages: usize, each: isize) -> Result<(Vec<(Room, u64)>, Vec<Delivered>)> {
+        let names: Vec<(String, f64)> = self.con().await.zrevrange_withscores("sb:rooms", 0, max - 1).await?;
+        if names.is_empty() {
+            return Ok((vec![], vec![]));
+        }
+        let (mut p, mut q) = (redis::pipe(), redis::pipe());
+        for (n, _) in &names { p.hgetall(format!("sb:room:{n}")).smembers(format!("sb:room:{n}:members")); }
+        for (n, _) in names.iter().take(with_messages) { q.zrevrange_withscores(Self::room_log(n), 0, each - 1); }
+        let mut con = self.con().await;
+        let rows: Vec<redis::Value> = p.query_async(&mut con).await?;
+        let logs: Vec<Vec<(String, f64)>> = q.query_async(&mut con).await?;
+        let mut rooms = vec![];
+        for ((name, at), r) in names.into_iter().zip(rows.chunks_exact(2)) {
+            let f: HashMap<String, String> = redis::from_redis_value(r[0].clone()).map_err(redis::RedisError::from)?;
+            if !f.is_empty() {
+                rooms.push((Room { name, f, members: redis::from_redis_value(r[1].clone()).map_err(redis::RedisError::from)? }, at as u64));
+            }
+        }
+        Ok((rooms, Self::sorted(logs)))
+    }
+
+    pub async fn direct_messages(&self, id: &str, others: &[String], each: isize) -> Result<Vec<Delivered>> {
+        if others.is_empty() {
+            return Ok(vec![]);
+        }
+        let mut p = redis::pipe();
+        for o in others { p.zrevrange_withscores(Self::dm_log(id, o), 0, each - 1); }
+        Ok(Self::sorted(p.query_async(&mut self.con().await).await?))
+    }
+
+    /// Several logs as one, oldest first. One message to two sessions is in two logs.
+    fn sorted(logs: Vec<Vec<(String, f64)>>) -> Vec<Delivered> {
+        let all: std::collections::BTreeMap<u64, Message> = logs.into_iter().flatten()
+            .filter_map(|(m, s)| Some((s as u64, serde_json::from_str(&m).ok()?))).collect();
+        all.into_iter().map(|(id, msg)| Delivered { id, msg, redelivered: false }).collect()
+    }
+
+    pub async fn delete_room(&self, r: &Room) -> Result<()> {
+        let mut p = redis::pipe();
+        p.atomic();
+        for m in &r.members { p.srem(format!("sb:member_of:{m}"), &r.name).ignore(); }
+        for s in ["", ":members", ":log", ":context", ":pads", ":todos", ":activity"] { p.del(format!("sb:room:{}{s}", r.name)).ignore(); }
+        p.zrem("sb:rooms", &r.name).ignore();
+        Ok(p.query_async(&mut self.con().await).await?)
+    }
+
+    /// Removes a session everywhere. If its Claude is still open, it starts afresh at its next prompt.
+    pub async fn delete_agent(&self, a: &Agent) -> Result<()> {
+        let (rooms, holder): (Vec<String>, Option<String>) = redis::pipe()
+            .smembers(format!("sb:member_of:{}", a.id)).get(format!("sb:name:{}", a.name())).query_async(&mut self.con().await).await?;
+        let mut p = redis::pipe();
+        p.atomic();
+        for r in &rooms { p.srem(format!("sb:room:{r}:members"), &a.id).ignore(); }
+        if holder.as_deref() == Some(&a.id) { p.del(format!("sb:name:{}", a.name())).ignore(); }
+        for k in ["agent", "member_of", "inbox", "lease", "auto"] { p.del(format!("sb:{k}:{}", a.id)).ignore(); }
+        p.del(format!("sb:session:{}:{}", a.get("machine"), a.get("sid"))).zrem("sb:agents", &a.id).ignore();
+        let _: () = p.query_async(&mut self.con().await).await?;
+        self.memory.forget_ids(&[&format!("{}:{}", a.get("machine"), a.get("sid"))]);
+        self.memory.forget_fields(&a.id);
+        self.memory.forget_inbox(&a.id);
+        let _ = self.changed.send(a.id.clone());
+        Ok(())
     }
 
     pub fn room_log(name: &str) -> String {

@@ -58,12 +58,14 @@ const main = async () => {
   const token = installKey(p.key);
   const label = process.env.CLAUDE_PLUGIN_OPTION_NAME || process.env.CLAUDE_PLUGIN_OPTION_name || hostname().split('.')[0];
 
+  const person = String(process.env.CLAUDE_PLUGIN_OPTION_PERSON_KEY ?? process.env.CLAUDE_PLUGIN_OPTION_person_key ?? '').trim();
+
   const saved = read(p.session);
   const before = saved?.sid ?? '';
   if (event === 'SessionStart') try { prune(dir); } catch { /* housekeeping only */ }
   // The monitor cannot read plugin settings or see a changed session id, so both are
   // handed over in an owner-only file. One file per session: sessions never share state.
-  if (before !== input.session_id || saved.url !== url || saved.token !== token) write(p.session, { sid: input.session_id, url, token });
+  if (before !== input.session_id || saved.url !== url || saved.token !== token || (saved.person ?? '') !== person) write(p.session, { sid: input.session_id, url, token, person });
 
   // After a failure, skip the mid-turn checks briefly so an outage cannot slow every tool call.
   const downAt = read(p.down)?.at ?? 0;
@@ -72,12 +74,12 @@ const main = async () => {
   const call = async (path, body, ms) => {
     const r = await fetch(url + path, {
       method: 'POST',
-      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', ...(person && { 'x-switchboard-person': person }) },
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(ms),
       redirect: 'error',
     });
-    if (!r.ok) throw Object.assign(new Error(`HTTP ${r.status}`), { status: r.status });
+    if (!r.ok) throw Object.assign(new Error(`HTTP ${r.status}`), { status: r.status, why: r.status === 403 ? (await r.json().catch(() => ({}))).error : '' });
     return r.json();
   };
 
@@ -103,7 +105,7 @@ const main = async () => {
   } catch (e) {
     write(p.down, { at: Date.now() });
     if (event === 'SessionStart') {
-      process.stdout.write(JSON.stringify({ systemMessage: `Switchboard is offline: ${e.status ? `the server answered ${e.status}` : 'the server cannot be reached'}. Messages from other sessions will not arrive.` }));
+      process.stdout.write(JSON.stringify({ systemMessage: e.why ? `Switchboard: ${String(e.why).slice(0, 300)}` : `Switchboard is offline: ${e.status ? `the server answered ${e.status}` : 'the server cannot be reached'}. Messages from other sessions will not arrive.` }));
     }
     return;
   }
