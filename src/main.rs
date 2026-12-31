@@ -4,6 +4,7 @@ mod http;
 mod hub;
 mod lua;
 mod mcp;
+mod memory;
 mod render;
 mod store;
 

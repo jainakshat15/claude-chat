@@ -171,55 +171,78 @@ local P='sb:'
 local id,now,lease,max_n,max_chars=ARGV[1],tonumber(ARGV[2]),tonumber(ARGV[3]),tonumber(ARGV[4]),tonumber(ARGV[5])
 local ik,lk=P..'inbox:'..id,P..'lease:'..id
 local all=redis.call('ZRANGE',ik,0,-1,'WITHSCORES')
-local out={'0'} local used,n,waiting=0,0,0
+local out={'0','0','','0','0'} local used,n,waiting,next=0,0,0,0
+local leases={} local h=redis.call('HGETALL',lk)
+for i=1,#h,2 do leases[h[i]]=tonumber(h[i+1]) end
 -- Oldest first. The first character of an entry is a type marker and not part of the message.
 for i=1,#all,2 do
   local m,seq=all[i],all[i+1]
-  local l=tonumber(redis.call('HGET',lk,seq) or '0')
+  local l=leases[seq] or 0
   if l<=now then
     local len=#m+220
     if waiting==0 and n<max_n and (n==0 or used+len<=max_chars) then
       used=used+len n=n+1
       redis.call('HSET',lk,seq,now+lease)
+      if next==0 or now+lease<next then next=now+lease end
       out[#out+1]=seq out[#out+1]=m out[#out+1]=(l>0) and '1' or '0'
-    else waiting=waiting+1 end
-  end
+    else
+      waiting=waiting+1 out[2]=seq
+      if waiting==1 then out[3]=string.sub(m,2) end
+    end
+  elseif next==0 or l<next then next=l end
 end
-if n>0 then redis.call('EXPIRE',lk,2592000) end
-out[1]=tostring(waiting)
+if n>0 then
+  redis.call('EXPIRE',lk,2592000)
+  local d=redis.call('HGET',P..'agent:'..id,'dropped')
+  if d then redis.call('HDEL',P..'agent:'..id,'dropped') out[5]=d end
+end
+out[1]=tostring(waiting) out[4]=string.format('%.0f',next)
 return out
 "#;
 
+/// Defines left(id,now): {waiting and unleased, highest such seq, oldest such message, when the next lease runs out or 0}
+macro_rules! left {
+    () => {
+        r#"
+local function left(id,now)
+  local all=redis.call('ZRANGE','sb:inbox:'..id,0,-1,'WITHSCORES')
+  if #all==0 then return {'0','0','','0'} end
+  local leases={} local h=redis.call('HGETALL','sb:lease:'..id)
+  for i=1,#h,2 do leases[h[i]]=tonumber(h[i+1]) end
+  local n,hi,first,next=0,'0','',0
+  for i=1,#all,2 do
+    local l=leases[all[i+1]] or 0
+    if l<=now then
+      n=n+1 hi=all[i+1]
+      if first=='' then first=string.sub(all[i],2) end
+    elseif next==0 or l<next then next=l end
+  end
+  return {tostring(n),hi,first,string.format('%.0f',next)}
+end
+"#
+    };
+}
+
+
 /// Acknowledges messages this session actually leased. `through` confirms every
 /// leased message up to a cursor; otherwise the listed sequence numbers.
-pub const ACK: &str = r#"
+pub const ACK: &str = concat!(left!(), r#"
 local P='sb:'
-local id,through=ARGV[1],tonumber(ARGV[2])
+local id,through,now=ARGV[1],tonumber(ARGV[2]),tonumber(ARGV[3])
 local ik,lk=P..'inbox:'..id,P..'lease:'..id
 local n=0
 local function drop(seq) if redis.call('HDEL',lk,seq)==1 then n=n+redis.call('ZREMRANGEBYSCORE',ik,seq,seq) end end
 if through>0 then
   for _,seq in ipairs(redis.call('HKEYS',lk)) do if tonumber(seq)<=through then drop(seq) end end
 end
-for i=3,#ARGV do drop(ARGV[i]) end
-return n
-"#;
+for i=4,#ARGV do drop(ARGV[i]) end
+local out=left(id,now) out[5]=tostring(n)
+return out
+"#);
 
-/// {waiting and unleased, highest such seq, oldest such message}
-pub const PENDING: &str = r#"
-local P='sb:'
-local id,now=ARGV[1],tonumber(ARGV[2])
-local all=redis.call('ZRANGE',P..'inbox:'..id,0,-1,'WITHSCORES')
-local n,hi,first=0,'0',''
-for i=1,#all,2 do
-  local l=tonumber(redis.call('HGET',P..'lease:'..id,all[i+1]) or '0')
-  if l<=now then
-    n=n+1 hi=all[i+1]
-    if first=='' then first=string.sub(all[i],2) end
-  end
-end
-return {tostring(n),hi,first}
-"#;
+pub const PENDING: &str = concat!(left!(), r#"
+return left(ARGV[1],tonumber(ARGV[2]))
+"#);
 
 /// Changes one shared item, only if it is still what the caller read. An empty new value deletes it.
 pub const BOARD_CHANGE: &str = r#"

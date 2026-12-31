@@ -388,7 +388,7 @@ impl Tools {
                         while let Ok(id) = rx.recv().await { if id == me.id { break } }
                     }).await;
                 };
-                let dropped = st.take_dropped(&me.id).await?;
+                let dropped = b.dropped;
                 let mut v = json!({"messages":wire(&b.messages),"more_waiting":b.waiting});
                 if let Some(c) = b.messages.iter().map(|m| m.id).max() {
                     v["cursor"] = json!(c);
@@ -497,7 +497,16 @@ impl ServerHandler for Tools {
             base: crate::http::base_url(&self.store.cfg.public_url, &parts.headers),
         };
         let args = Value::Object(req.arguments.unwrap_or_default());
-        Ok(match self.call(&caller, &req.name, args).await {
+        let done = if req.name == "check_inbox" {
+            // May wait a long time, so it stops when the client hangs up.
+            self.call(&caller, &req.name, args).await
+        } else {
+            // Runs to the end even if the client hangs up, so memory and Redis never disagree.
+            let (me, name) = (self.clone(), req.name.clone());
+            tokio::spawn(async move { me.call(&caller, &name, args).await }).await
+                .unwrap_or_else(|_| Err(Error::User("internal error".into())))
+        };
+        Ok(match done {
             Ok(v) => CallToolResult::structured(v),
             Err(e) => {
                 if let Error::Redis(r) = &e { tracing::error!(tool = %req.name, error = %r, "redis error") }

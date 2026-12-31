@@ -157,7 +157,9 @@ struct Hook {
 }
 
 async fn hook(State(app): State<App>, axum::Extension(Install(machine)): axum::Extension<Install>, headers: HeaderMap, Json(h): Json<Hook>) -> Response {
-    match handle_hook(&app, &machine, &client_ip(&headers), h).await {
+    // Runs to the end even if the client hangs up, so memory and Redis never disagree.
+    let done = tokio::spawn(async move { handle_hook(&app, &machine, &client_ip(&headers), h).await }).await;
+    match done.unwrap_or_else(|_| Err(Error::User("internal error".into()))) {
         Ok(v) => Json(v).into_response(),
         Err(e) => fail(e),
     }
@@ -185,7 +187,7 @@ async fn handle_hook(app: &App, machine: &str, ip: &str, h: Hook) -> Result<Valu
         }
         f => f,
     };
-    let Some((mut me, created)) = found else {
+    let Some((me, created)) = found else {
         return Ok(json!({"context":"","ack":[]}));
     };
     if h.seen > 0 {
@@ -203,15 +205,15 @@ async fn handle_hook(app: &App, machine: &str, ip: &str, h: Hook) -> Result<Valu
     let mut intro = String::new();
     let batch = match h.event.as_str() {
         "SessionStart" => {
-            f.push(("busy", "0".into()));
-            f.push(("streak", "0".into()));
+            st.memory.set_busy(&me.id, false);
+            st.memory.set_streak(&me.id, 0);
             // Resume, clear and compact all lose the earlier introduction.
             intro = introduce(app, &me).await?;
             take(st, &me, 7000).await?
         }
         "UserPromptSubmit" => {
-            f.push(("busy", "1".into()));
-            f.push(("streak", "0".into()));
+            st.memory.set_busy(&me.id, true);
+            st.memory.set_streak(&me.id, 0);
             if h.human {
                 st.human_input(&me.id).await?;
             }
@@ -222,8 +224,8 @@ async fn handle_hook(app: &App, machine: &str, ip: &str, h: Hook) -> Result<Valu
         }
         "PostToolBatch" => {
             if !me.busy() || me.num("streak") > 0 {
-                f.push(("busy", "1".into()));
-                f.push(("streak", "0".into()));
+                st.memory.set_busy(&me.id, true);
+                st.memory.set_streak(&me.id, 0);
             }
             take(st, &me, 8500).await?
         }
@@ -231,27 +233,23 @@ async fn handle_hook(app: &App, machine: &str, ip: &str, h: Hook) -> Result<Valu
             let streak = me.num("streak");
             let b = if streak < MAX_STOP_STREAK { take(st, &me, 8500).await? } else { empty };
             if b.messages.is_empty() {
-                f.push(("busy", "0".into()));
-                f.push(("streak", "0".into()));
+                st.memory.set_busy(&me.id, false);
+                st.memory.set_streak(&me.id, 0);
             } else {
-                f.push(("streak", (streak + 1).to_string()));
+                st.memory.set_streak(&me.id, streak + 1);
             }
             b
         }
         "StopFailure" | "Interrupt" => {
-            f.push(("busy", "0".into()));
+            st.memory.set_busy(&me.id, false);
             empty
         }
         _ => empty,
     };
     st.set(&me.id, &f).await?;
     st.touch(&me).await?;
-    for (k, v) in f {
-        me.f.insert(k.into(), v);
-    }
     // Re-evaluate wake-ups: a message may have landed while the session looked busy.
     let _ = st.changed.send(me.id.clone());
-    let dropped = if batch.messages.is_empty() { 0 } else { st.take_dropped(&me.id).await? };
     let mut news = String::new();
     if create || h.event == "SessionStart" {
         for (room, n, lines) in st.board_news(&me.id).await? {
@@ -259,7 +257,7 @@ async fn handle_hook(app: &App, machine: &str, ip: &str, h: Hook) -> Result<Valu
         }
         news = news.chars().take(1500).collect();
     }
-    let text = [intro, news, render::batch(&batch, dropped)].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n");
+    let text = [intro, news, render::batch(&batch, batch.dropped)].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n");
     tracing::debug!(event = %h.event, source = %h.source, session = %me.name(), delivered = batch.messages.len(), "hook");
     Ok(json!({"session":me.id,"context":text,"ack":batch.messages.iter().map(|m| m.id).collect::<Vec<_>>()}))
 }

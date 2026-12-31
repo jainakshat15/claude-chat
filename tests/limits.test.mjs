@@ -36,8 +36,8 @@ test('a Redis outage gives clear errors, then recovers with data intact', { skip
   try {
     const T = o.token(); const p = await register(o, T, 'pp'); await room(o, p, 'pair', await register(o, T, 'qq')); await call(o, T, 'send_message', { session: p, to: 'qq', body: 'durable' });
     d('kill'); await sleep(300);
-    const t = Date.now(); const h = await fetch(`${o.url}/healthz`); assert.equal(h.status, 503); assert.ok(Date.now() - t < 4000);
     const r = await fetch(`${o.url}/v1/hook`, { method: 'POST', headers: { authorization: `Bearer ${T}`, 'content-type': 'application/json' }, body: JSON.stringify({ event: 'Stop', session_id: uuid() }) }); assert.equal(r.status, 503);
+    const t = Date.now(); const h = await fetch(`${o.url}/healthz`); assert.equal(h.status, 503); assert.ok(Date.now() - t < 4000);
     d('start'); assert.ok(await until(async () => (await fetch(`${o.url}/healthz`)).ok, 15_000), 'recovers');
     assert.equal((await call(o, T, 'read_messages', { session: p, with: 'qq' })).messages[0].body, 'durable');
   } finally { await o.down(); }

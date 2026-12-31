@@ -43,6 +43,7 @@ What Redis needs:
 - **A single server.** Redis Cluster is not supported, and Switchboard refuses to start on one.
 - **Lua scripts** (`EVAL` and `EVALSHA`).
 - **`maxmemory-policy noeviction`.** Otherwise a full Redis can silently drop messages. Switchboard logs a warning.
+- **One Switchboard server per Redis database.** The server keeps what it knows in memory and pushes changes to sessions, so quiet sessions cost no Redis commands. A second server on the same database would miss those changes. Restart Switchboard after editing or restoring its data by hand.
 - **Persistence**, if messages must survive a Redis restart. `appendonly yes` with `appendfsync always` is safest; `everysec` can lose the last second.
 
 Every key starts with `sb:`, so sharing a Redis with other software is fine. An access rule needs the key pattern `~sb:*`.

@@ -1,6 +1,6 @@
 {
   "name": "switchboard",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "Rooms and direct messages between Claude Code sessions on different machines",
   "userConfig": {
     "server_url": {

@@ -1,11 +1,11 @@
-use std::{collections::HashMap, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use redis::{AsyncCommands, FromRedisValue, Script, aio::ConnectionManager, aio::ConnectionManagerConfig};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::broadcast;
 
-use crate::{config::Config, lua};
+use crate::{config::Config, lua, memory::Memory};
 
 /// Errors a caller can act on, versus infrastructure failures they cannot.
 #[derive(Debug, thiserror::Error)]
@@ -46,6 +46,8 @@ pub struct Delivered {
 pub struct Batch {
     pub messages: Vec<Delivered>,
     pub waiting: u64,
+    /// Older messages lost to a full inbox since the last delivery.
+    pub dropped: u64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -68,10 +70,24 @@ impl Agent {
     }
 }
 
+#[derive(Clone, Debug)]
 pub struct Pending {
     pub waiting: u64,
     pub newest: u64,
     pub first: Option<Message>,
+    /// When an unconfirmed delivery runs out and counts as waiting again (ms).
+    pub retry_at: Option<u64>,
+}
+impl Pending {
+    /// The first four values every inbox script answers with.
+    fn read(r: &[String]) -> Self {
+        Self {
+            waiting: r[0].parse().unwrap_or(0),
+            newest: r[1].parse().unwrap_or(0),
+            first: serde_json::from_str(&r[2]).ok(),
+            retry_at: r[3].parse().ok().filter(|t| *t > 0),
+        }
+    }
 }
 
 pub enum Dest {
@@ -104,10 +120,14 @@ impl Room {
 #[derive(Clone)]
 pub struct Store {
     con: ConnectionManager,
+    pub memory: Arc<Memory>,
     pub cfg: Config,
     /// Announces agent ids whose inbox or state changed, to wake live streams.
     pub changed: broadcast::Sender<String>,
 }
+
+/// After this long without a command the connection is checked before it is used.
+const QUIET: Duration = Duration::from_secs(10);
 
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -185,7 +205,28 @@ impl Store {
         if info.lines().any(|l| l.starts_with("maxmemory_policy:") && !l.contains("noeviction")) {
             tracing::warn!("Redis may evict keys when memory is full, which would lose messages; set maxmemory-policy to noeviction");
         }
-        Ok(Self { con, cfg, changed: broadcast::channel(256).0 })
+        Ok(Self { con, memory: Arc::default(), cfg, changed: broadcast::channel(256).0 })
+    }
+
+    /// The connection to use for one command. Redis servers and networks close idle
+    /// connections, which only shows when the next command fails. So after a quiet
+    /// spell a PING goes first and takes that failure, and reconnects if needed.
+    async fn con(&self) -> ConnectionManager {
+        if self.memory.quiet_for() >= QUIET {
+            for wait in [0, 50, 200, 500, 1000] {
+                tokio::time::sleep(Duration::from_millis(wait)).await;
+                let ping = redis::cmd("PING").query_async::<String>(&mut self.con.clone()).await;
+                match ping {
+                    Ok(_) => break,
+                    Err(e) => {
+                        tracing::info!(error = %e, "idle Redis connection was closed; reconnecting");
+                        self.memory.doubt();
+                    }
+                }
+            }
+        }
+        self.memory.used();
+        self.con.clone()
     }
 
     async fn run<T: FromRedisValue>(&self, script: &str, args: &[String]) -> Result<T> {
@@ -194,18 +235,29 @@ impl Store {
         for a in args {
             inv.arg(a);
         }
-        Ok(inv.invoke_async(&mut self.con.clone()).await?)
+        match inv.invoke_async(&mut self.con().await).await {
+            Ok(v) => Ok(v),
+            Err(e) => {
+                self.memory.doubt();
+                Err(e.into())
+            }
+        }
     }
 
     pub async fn ping(&self) -> Result<()> {
-        let _: String = redis::cmd("PING").query_async(&mut self.con.clone()).await?;
+        // Asked often by health checks. A failed script clears this at once.
+        if self.memory.redis_ok(Duration::from_secs(300)) {
+            return Ok(());
+        }
+        let _: String = redis::cmd("PING").query_async(&mut self.con().await).await?;
+        self.memory.set_redis_ok();
         Ok(())
     }
 
     /// Counts one action against an address; refuses once the hourly limit is reached.
     pub async fn ip_limit(&self, what: &str, ip: &str, max: u64) -> Result<()> {
         let key = format!("sb:ip:{what}:{}:{}", &sha(ip)[..16], now_ms() / 3_600_000);
-        let (n,): (u64,) = redis::pipe().atomic().incr(&key, 1).expire(&key, 7200).ignore().query_async(&mut self.con.clone()).await?;
+        let (n,): (u64,) = redis::pipe().atomic().incr(&key, 1).expire(&key, 7200).ignore().query_async(&mut self.con().await).await?;
         if n > max {
             return user(format!("too many new {what} from this network in the last hour; try again later"));
         }
@@ -219,6 +271,18 @@ impl Store {
     pub async fn register(
         &self, machine: &str, sid: &str, prev: &str, base: &str, create: bool,
     ) -> Result<Option<(Agent, bool)>> {
+        let key = |sid: &str| format!("{machine}:{sid}");
+        if prev.is_empty() || prev == sid {
+            match self.memory.id(&key(sid)) {
+                Some(Some(id)) => match self.agent(&id).await? {
+                    Some(a) => return Ok(Some((a, false))),
+                    None => self.memory.forget_ids(&[&key(sid)]),
+                },
+                Some(None) if !create => return Ok(None),
+                _ => {}
+            }
+        }
+        let version = self.memory.ids_version();
         let base = { let s = slug(base); if s.len() < 2 { slug(machine) } else { s } };
         let r: Vec<String> = self
             .run(lua::REGISTER, &[
@@ -226,16 +290,38 @@ impl Store {
                 now_ms().to_string(), self.cfg.ttl().to_string(), (create as u8).to_string(),
             ])
             .await?;
-        if r[1] == "absent" {
-            return Ok(None);
+        match r[1].as_str() {
+            "absent" => {
+                self.memory.learn_id(&key(sid), None, version);
+                return Ok(None);
+            }
+            "existing" => self.memory.learn_id(&key(sid), Some(r[0].clone()), version),
+            _ => {
+                self.memory.forget_ids(&[&key(sid), &key(prev)]);
+                self.memory.forget_fields(&r[0]);
+            }
         }
         let agent = self.agent(&r[0]).await?.ok_or_else(|| Error::User("session expired; retry".into()))?;
         Ok(Some((agent, r[1] == "created")))
     }
 
     pub async fn agent(&self, id: &str) -> Result<Option<Agent>> {
-        let f: HashMap<String, String> = self.con.clone().hgetall(format!("sb:agent:{id}")).await?;
-        Ok((!f.is_empty()).then(|| Agent { id: id.into(), f }))
+        let mut f = match self.memory.fields(id) {
+            Some(f) => f,
+            None => {
+                let version = self.memory.fields_version(id);
+                let f: HashMap<String, String> = self.con().await.hgetall(format!("sb:agent:{id}")).await?;
+                if f.is_empty() {
+                    return Ok(None);
+                }
+                self.memory.learn_fields(id, &f, version);
+                f
+            }
+        };
+        let (busy, streak) = self.memory.activity(id);
+        f.insert("busy".into(), (busy as u8).to_string());
+        f.insert("streak".into(), streak.to_string());
+        Ok(Some(Agent { id: id.into(), f }))
     }
 
     /// The handle is 128 random bits and only ever shown to its own session, so holding it is the proof.
@@ -247,30 +333,43 @@ impl Store {
         }
     }
 
+    /// Saves only what differs from what is stored already.
     pub async fn set(&self, id: &str, fields: &[(&str, String)]) -> Result<()> {
-        let key = format!("sb:agent:{id}");
-        let mut p = redis::pipe();
-        p.atomic();
-        if !fields.is_empty() {
-            p.hset_multiple(&key, fields).ignore();
+        let known = self.memory.fields(id).unwrap_or_default();
+        let new: Vec<_> = fields.iter().filter(|(k, v)| known.get(*k) != Some(v)).cloned().collect();
+        if new.is_empty() {
+            return Ok(());
         }
-        p.zadd("sb:agents", id, now_ms()).ignore();
-        p.expire(&key, self.cfg.ttl() as i64).ignore();
-        let _: () = p.query_async(&mut self.con.clone()).await?;
-        Ok(())
+        let r: std::result::Result<(), _> = self.con().await.hset_multiple(format!("sb:agent:{id}"), &new).await;
+        self.memory.forget_fields(id);
+        Ok(r?)
     }
 
+    /// Notes that a session is active. Redis hears of it once an hour, which is plenty
+    /// for expiry times counted in days.
     pub async fn touch(&self, a: &Agent) -> Result<()> {
-        self.set(&a.id, &[]).await?;
-        let key = format!("sb:session:{}:{}", a.get("machine"), a.get("sid"));
-        let mine = format!("sb:member_of:{}", a.id);
+        let now = now_ms();
+        if !self.memory.seen(&a.id, now) {
+            return Ok(());
+        }
         let ttl = self.cfg.ttl() as i64;
-        let _: () = redis::pipe().expire(key, ttl).ignore().expire(format!("sb:name:{}", a.name()), ttl).ignore().expire(mine, ttl).ignore().query_async(&mut self.con.clone()).await?;
+        let mut p = redis::pipe();
+        p.zadd("sb:agents", &a.id, now).ignore();
+        for k in [
+            format!("sb:agent:{}", a.id), format!("sb:session:{}:{}", a.get("machine"), a.get("sid")),
+            format!("sb:name:{}", a.name()), format!("sb:member_of:{}", a.id),
+        ] {
+            p.expire(k, ttl).ignore();
+        }
+        let _: () = p.query_async(&mut self.con().await).await?;
+        self.memory.saved(&a.id, now);
         Ok(())
     }
 
     pub async fn rename(&self, id: &str, name: &str) -> Result<bool> {
-        Ok(self.run::<i64>(lua::RENAME, &[id.into(), name.into(), self.cfg.ttl().to_string()]).await? == 1)
+        let done = self.run::<i64>(lua::RENAME, &[id.into(), name.into(), self.cfg.ttl().to_string()]).await? == 1;
+        self.memory.forget_fields(id);
+        Ok(done)
     }
 
     /// Every session sharing a room with this one, itself included. Nobody else is visible.
@@ -289,7 +388,12 @@ impl Store {
     }
 
     pub async fn last_seen(&self, id: &str) -> Result<u64> {
-        Ok(self.con.clone().zscore::<_, _, Option<f64>>("sb:agents", id).await?.unwrap_or(0.0) as u64)
+        if let Some(at) = self.memory.last_seen(id) {
+            return Ok(at);
+        }
+        let at = self.con().await.zscore::<_, _, Option<f64>>("sb:agents", id).await?.unwrap_or(0.0) as u64;
+        self.memory.learn_last_seen(id, at);
+        Ok(at)
     }
 
     /// Finds a session by name among those sharing a room with `me`.
@@ -307,9 +411,8 @@ impl Store {
     pub async fn names(&self, ids: &[String]) -> Result<HashMap<String, String>> {
         let mut out = HashMap::new();
         for id in ids {
-            let n: Option<String> = self.con.clone().hget(format!("sb:agent:{id}"), "name").await?;
-            if let Some(n) = n {
-                out.insert(id.clone(), n);
+            if let Some(a) = self.agent(id).await? {
+                out.insert(id.clone(), a.name().to_string());
             }
         }
         Ok(out)
@@ -317,7 +420,11 @@ impl Store {
 
     /// A person typed something, so automatic replies are allowed again.
     pub async fn human_input(&self, id: &str) -> Result<()> {
-        Ok(self.con.clone().del(format!("sb:auto:{id}")).await?)
+        if !self.memory.guard_clear(id) {
+            let _: () = self.con().await.del(format!("sb:auto:{id}")).await?;
+            self.memory.set_guard_clear(id, true);
+        }
+        Ok(())
     }
 
     // ---- rooms --------------------------------------------------------------
@@ -372,16 +479,16 @@ impl Store {
         let (n,): (i64,) = redis::pipe().atomic()
             .srem(format!("sb:room:{name}:members"), id)
             .srem(format!("sb:member_of:{id}"), name).ignore()
-            .query_async(&mut self.con.clone()).await?;
+            .query_async(&mut self.con().await).await?;
         Ok(n == 1)
     }
 
     pub async fn room(&self, name: &str) -> Result<Option<Room>> {
-        let f: HashMap<String, String> = self.con.clone().hgetall(format!("sb:room:{name}")).await?;
+        let f: HashMap<String, String> = self.con().await.hgetall(format!("sb:room:{name}")).await?;
         if f.is_empty() {
             return Ok(None);
         }
-        let members = self.con.clone().smembers(format!("sb:room:{name}:members")).await?;
+        let members = self.con().await.smembers(format!("sb:room:{name}:members")).await?;
         Ok(Some(Room { name: name.into(), f, members }))
     }
 
@@ -395,14 +502,14 @@ impl Store {
     /// Rooms this session is in. Forgets rooms that expired.
     pub async fn my_rooms(&self, id: &str) -> Result<Vec<Room>> {
         let key = format!("sb:member_of:{id}");
-        let mut names: Vec<String> = self.con.clone().smembers(&key).await?;
+        let mut names: Vec<String> = self.con().await.smembers(&key).await?;
         names.sort();
         let mut out = vec![];
         for n in names {
             match self.room(&n).await? {
                 Some(r) if r.members.iter().any(|m| m == id) => out.push(r),
                 _ => {
-                    let _: () = self.con.clone().srem(&key, &n).await?;
+                    let _: () = self.con().await.srem(&key, &n).await?;
                 }
             }
         }
@@ -410,24 +517,24 @@ impl Store {
     }
 
     pub async fn set_room(&self, name: &str, fields: &[(&str, String)]) -> Result<()> {
-        Ok(self.con.clone().hset_multiple(format!("sb:room:{name}"), fields).await?)
+        Ok(self.con().await.hset_multiple(format!("sb:room:{name}"), fields).await?)
     }
 
     // ---- shared context, scratchpads and todos --------------------------------
 
     pub async fn board(&self, room: &str, kind: &str) -> Result<HashMap<String, String>> {
-        Ok(self.con.clone().hgetall(format!("sb:room:{room}:{kind}")).await?)
+        Ok(self.con().await.hgetall(format!("sb:room:{room}:{kind}")).await?)
     }
 
     pub async fn board_names(&self, room: &str, kind: &str) -> Result<Vec<String>> {
-        let mut n: Vec<String> = self.con.clone().hkeys(format!("sb:room:{room}:{kind}")).await?;
+        let mut n: Vec<String> = self.con().await.hkeys(format!("sb:room:{room}:{kind}")).await?;
         n.sort();
         Ok(n)
     }
 
     /// Reserves `n` todo numbers and returns the last. Numbers are never reused.
     pub async fn board_next_ids(&self, room: &str, n: usize) -> Result<u64> {
-        Ok(self.con.clone().hincr(format!("sb:room:{room}"), "todo_seq", n).await?)
+        Ok(self.con().await.hincr(format!("sb:room:{room}"), "todo_seq", n).await?)
     }
 
     /// Reads an item, lets `f` decide the new value (None deletes) and saves it only if
@@ -437,14 +544,17 @@ impl Store {
         f: impl Fn(Option<&str>) -> Result<(Option<String>, String, T)>,
     ) -> Result<T> {
         for n in 0..25u64 {
-            let cur: Option<String> = self.con.clone().hget(format!("sb:room:{room}:{kind}"), field).await?;
+            let cur: Option<String> = self.con().await.hget(format!("sb:room:{room}:{kind}"), field).await?;
             let (new, what, out) = f(cur.as_deref())?;
             let r: String = self.run(lua::BOARD_CHANGE, &[
                 room.into(), id.into(), kind.into(), field.into(), cur.unwrap_or_default(), new.unwrap_or_default(),
                 max.to_string(), self.cfg.ttl().to_string(), now_ms().to_string(), what.replace('\n', " "),
             ]).await?;
             match r.as_str() {
-                "ok" => return Ok(out),
+                "ok" => {
+                    self.memory.board_changed();
+                    return Ok(out);
+                }
                 "full" => return user(format!("this room already has the most it can hold ({max}); delete something first")),
                 "not_member" => return user("this session is no longer in that room"),
                 _ => tokio::time::sleep(Duration::from_millis(5 + now_ms() % 20 + n * 5)).await,
@@ -461,7 +571,9 @@ impl Store {
 
     /// Room name, number of changes by others since last time, and the latest few.
     pub async fn board_news(&self, id: &str) -> Result<Vec<(String, u64, Vec<String>)>> {
+        let Some(count) = self.memory.unread_news(id) else { return Ok(vec![]) };
         let r: Vec<String> = self.run(lua::BOARD_NEWS, &[id.into(), "6".into()]).await?;
+        self.memory.news_read(id, count);
         Ok(r.split(String::is_empty).filter(|c| c.len() > 2)
             .map(|c| (c[0].clone(), c[1].parse().unwrap_or(0), c[2..].to_vec())).collect())
     }
@@ -490,12 +602,15 @@ impl Store {
             c.inbox_cap.to_string(), c.log_cap.to_string(), c.ttl().to_string(),
         ];
         args.extend(only.iter().cloned());
+        self.memory.set_guard_clear(&from.id, false);
         let r: Vec<String> = self.run(lua::SEND, &args).await?;
         let id = r[1].parse().unwrap_or(0);
         match r[0].as_str() {
             "sent" => {
                 let recipients = r[2..].to_vec();
+                // This is the push: the inbox is marked as changed, then its stream is woken.
                 for a in &recipients {
+                    self.memory.forget_inbox(a);
                     let _ = self.changed.send(a.clone());
                 }
                 Ok(Sent { id, duplicate: false, recipients })
@@ -512,55 +627,60 @@ impl Store {
     }
 
     pub async fn take(&self, id: &str, lease: Duration, max_n: u64, max_chars: u64) -> Result<Batch> {
+        if self.memory.inbox(id, now_ms()).is_some_and(|p| p.waiting == 0) {
+            return Ok(Batch::default());
+        }
+        let version = self.memory.start_inbox_change(id);
         let r: Vec<String> = self
             .run(lua::TAKE, &[
                 id.into(), now_ms().to_string(), lease.as_millis().to_string(),
                 max_n.to_string(), max_chars.to_string(),
             ])
             .await?;
+        let left = Pending::read(&r);
+        self.memory.finish_inbox_change(id, &left, version);
         let mut messages = vec![];
-        for c in r[1..].chunks_exact(3) {
+        for c in r[5..].chunks_exact(3) {
             match (c[0].parse(), serde_json::from_str(&c[1][1..])) {
                 (Ok(id), Ok(msg)) => messages.push(Delivered { id, msg, redelivered: c[2] == "1" }),
                 _ => tracing::error!(seq = %c[0], "skipping an unreadable message"),
             }
         }
-        Ok(Batch { messages, waiting: r[0].parse().unwrap_or(0) })
+        Ok(Batch { messages, waiting: left.waiting, dropped: r[4].parse().unwrap_or(0) })
     }
 
     pub async fn ack(&self, id: &str, through: u64, seqs: &[u64]) -> Result<u64> {
         if through == 0 && seqs.is_empty() {
             return Ok(0);
         }
-        let mut args = vec![id.to_string(), through.to_string()];
+        // Nothing waiting and nothing handed out means nothing to confirm.
+        if self.memory.inbox(id, now_ms()).is_some_and(|p| p.waiting == 0 && p.retry_at.is_none()) {
+            return Ok(0);
+        }
+        let mut args = vec![id.to_string(), through.to_string(), now_ms().to_string()];
         args.extend(seqs.iter().map(u64::to_string));
-        self.run(lua::ACK, &args).await
+        let version = self.memory.start_inbox_change(id);
+        let r: Vec<String> = self.run(lua::ACK, &args).await?;
+        self.memory.finish_inbox_change(id, &Pending::read(&r), version);
+        Ok(r[4].parse().unwrap_or(0))
     }
 
     pub async fn pending(&self, id: &str) -> Result<Pending> {
-        let r: Vec<String> = self.run(lua::PENDING, &[id.into(), now_ms().to_string()]).await?;
-        Ok(Pending {
-            waiting: r[0].parse().unwrap_or(0),
-            newest: r[1].parse().unwrap_or(0),
-            first: serde_json::from_str(&r[2]).ok(),
-        })
-    }
-
-    /// Reads and clears the count of messages lost to a full inbox.
-    pub async fn take_dropped(&self, id: &str) -> Result<u64> {
-        let key = format!("sb:agent:{id}");
-        let n: Option<u64> = self.con.clone().hget(&key, "dropped").await?;
-        if n.unwrap_or(0) > 0 {
-            let _: () = self.con.clone().hdel(&key, "dropped").await?;
+        if let Some(p) = self.memory.inbox(id, now_ms()) {
+            return Ok(p);
         }
-        Ok(n.unwrap_or(0))
+        let version = self.memory.inbox_version(id);
+        let r: Vec<String> = self.run(lua::PENDING, &[id.into(), now_ms().to_string()]).await?;
+        let p = Pending::read(&r);
+        self.memory.learn_inbox(id, &p, version);
+        Ok(p)
     }
 
     /// Newest `limit` messages before `before` (0 = latest), oldest first.
     pub async fn history(&self, log: &str, before: u64, limit: isize) -> Result<Vec<Delivered>> {
         let max = if before == 0 { "+inf".to_string() } else { format!("({before}") };
         let rows: Vec<(String, f64)> =
-            self.con.clone().zrevrangebyscore_limit_withscores(log, max, "-inf", 0, limit).await?;
+            self.con().await.zrevrangebyscore_limit_withscores(log, max, "-inf", 0, limit).await?;
         Ok(rows
             .into_iter()
             .rev()
