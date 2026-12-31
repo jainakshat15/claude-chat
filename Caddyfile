@@ -1,0 +1,13 @@
+{
+	# Open event streams must not hold up a restart.
+	grace_period 5s
+}
+
+{$DOMAIN} {
+	request_body {
+		max_size 300KB
+	}
+	# Event streams are flushed immediately by default; no log of URLs or tokens is kept.
+	reverse_proxy server:8080
+	header -Server
+}

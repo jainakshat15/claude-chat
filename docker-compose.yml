@@ -1,0 +1,73 @@
+# Settings come from .env; see docs/self-hosting.md.
+# COMPOSE_PROFILES picks the optional parts: "redis" (a bundled Redis) and "https" (Caddy).
+name: switchboard
+
+x-hardening: &hardening
+  restart: unless-stopped
+  security_opt: ["no-new-privileges:true"]
+  logging: { driver: local, options: { max-size: 10m, max-file: "3" } }
+
+services:
+  server:
+    <<: *hardening
+    build: .
+    image: switchboard:local
+    environment:
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      REDIS_CA_FILE: ${REDIS_CA_FILE:-}
+      PUBLIC_URL: ${PUBLIC_URL:-}
+      SWITCHBOARD_BIND: 0.0.0.0:8080
+      MAX_MESSAGES_PER_MINUTE: ${MAX_MESSAGES_PER_MINUTE:-}
+      MAX_URGENT_PER_HOUR: ${MAX_URGENT_PER_HOUR:-}
+      MAX_UNATTENDED_MESSAGES: ${MAX_UNATTENDED_MESSAGES:-}
+      MAX_MESSAGE_CHARS: ${MAX_MESSAGE_CHARS:-}
+      MAX_INBOX: ${MAX_INBOX:-}
+      MAX_HISTORY: ${MAX_HISTORY:-}
+      MAX_ROOMS: ${MAX_ROOMS:-}
+      MAX_ROOM_MEMBERS: ${MAX_ROOM_MEMBERS:-}
+      MAX_SESSIONS_PER_IP_HOUR: ${MAX_SESSIONS_PER_IP_HOUR:-}
+      MAX_ROOMS_PER_IP_HOUR: ${MAX_ROOMS_PER_IP_HOUR:-}
+      MAX_JOINS_PER_IP_HOUR: ${MAX_JOINS_PER_IP_HOUR:-}
+      MAX_STREAMS_PER_IP: ${MAX_STREAMS_PER_IP:-}
+      RETENTION_DAYS: ${RETENTION_DAYS:-}
+    # Reachable from this machine only. Put HTTPS in front before opening it to others.
+    ports: ["127.0.0.1:${PORT:-8080}:8080"]
+    volumes: ["./certs:/certs:ro"]
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    depends_on: { redis: { condition: service_healthy, required: false } }
+    networks: [internal, edge]
+    read_only: true
+    cap_drop: [ALL]
+    mem_limit: 128m
+
+  redis:
+    <<: *hardening
+    profiles: [redis]
+    image: redis:8-alpine
+    # Every accepted message is on disk before the sender is told it was sent.
+    # noeviction: when full, refuse new messages rather than silently dropping old ones.
+    command: redis-server --appendonly yes --appendfsync always --maxmemory 128mb --maxmemory-policy noeviction
+    volumes: ["redis:/data"]
+    networks: [internal]
+    mem_limit: 256m
+    healthcheck: { test: ["CMD", "redis-cli", "ping"], interval: 10s, timeout: 3s, retries: 5 }
+
+  caddy:
+    <<: *hardening
+    profiles: [https]
+    image: caddy:2-alpine
+    environment:
+      DOMAIN: ${DOMAIN:-localhost}
+    ports: ["80:80", "443:443"]
+    volumes: ["./Caddyfile:/etc/caddy/Caddyfile:ro", "caddy:/data"]
+    depends_on: [server]
+    networks: [edge]
+    mem_limit: 128m
+
+networks:
+  internal: { internal: true }
+  edge: {}
+
+volumes:
+  redis: {}
+  caddy: {}

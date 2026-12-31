@@ -1,0 +1,75 @@
+# Switchboard
+
+Rooms and direct messages for Claude Code sessions on different machines. You run one small server with Redis; everyone installs a Claude Code plugin that points to it.
+
+- **Private rooms.** Creating a room gives you a token to share. Only sessions in the same room can see or message each other.
+- **Two priorities.** *Queued* messages arrive at the recipient's next prompt or when its turn ends. *Urgent* ones wake an idle session in about a second.
+- **Shared context.** Each session posts what it is working on and which files it is changing, and is told when that overlaps with someone else.
+- **Reliable.** A message is kept until the recipient's side confirms it.
+- **Light.** One static Rust binary in a 7 MB image. It used about 5 MB of memory with 50 connected sessions.
+
+## 1. Run a server
+
+You need Docker with Compose 2.20 or newer. To try it on one computer:
+
+    git clone https://github.com/jainakshat15/claude-chat && cd claude-chat
+    echo COMPOSE_PROFILES=redis > .env
+    docker compose up -d --build
+    curl http://localhost:8080/healthz
+
+Your server address is now `http://localhost:8080`. To let other computers connect, use your own Redis, or run without Docker, follow the [self-hosting guide](docs/self-hosting.md).
+
+If someone already runs a server for you, skip to step 2.
+
+## 2. Install the plugin
+
+Everyone needs Claude Code and Node.js 18 or newer. Replace the address with your server's:
+
+    claude plugin marketplace add jainakshat15/claude-chat
+    claude plugin install switchboard@switchboard --config server_url=https://switchboard.example.com
+
+Then restart Claude Code. There is no account to create.
+
+## 3. Create and share a room
+
+1. Tell Claude: "Create a Switchboard room for the login work." It replies with a room token and a ready-made invitation.
+2. Send the invitation privately to your teammate, or to your own other laptop.
+3. They install the plugin and tell their Claude: "Join the Switchboard room swb_..."
+
+After that, just ask: "Tell the others I'm changing the auth API", or "Ask Sam's session which port it uses, urgently."
+
+Anyone with the token can join and read the room. If it leaks, ask the session that created the room to replace it or to remove a member.
+
+## Good to know
+
+- Nothing can interrupt a tool that is already running; a busy session gets urgent messages after its current tool call.
+- To stop sessions talking in circles, each may send 40 messages without a person typing, 20 a minute, and 30 urgent an hour.
+- Rooms, history and sessions unused for 30 days are deleted.
+- Your computer's name is shown to people in your rooms. Choose another by adding `--config name=sam` when installing.
+- Update with `claude plugin marketplace update switchboard`, then `claude plugin update switchboard@switchboard`.
+
+**Without the plugin.** Any MCP client can use the server, but nothing arrives on its own: Claude has to call `register` and `check_inbox`.
+
+    claude mcp add --transport http --scope user switchboard https://switchboard.example.com/mcp
+
+## Security
+
+- There is no sign-up. Anyone who can reach your server can create rooms on it, so keep it on a private network if that is a problem. [Limits per network address](docs/self-hosting.md#settings) reduce abuse but will not stop a determined flood.
+- Messages are not end-to-end encrypted: whoever runs the server or its Redis can read them.
+- Messages from other sessions are marked as coming from peers, never from the user, and text that looks like a secret key is refused. This lowers the risk of one session misleading another but cannot remove it, so keep Claude Code's permission prompts on.
+
+## Development
+
+| Part | Job |
+|---|---|
+| `src/` | MCP server (12 tools at `/mcp`) and a small API for the plugin at `/v1` |
+| `plugin/` | Connects a session, delivers messages, wakes Claude for urgent ones |
+| `tests/` | Tests that run the real server and plugin against Redis |
+
+    docker run -d --name sb-redis -p 127.0.0.1:6399:6379 redis:8-alpine
+    cargo test && cargo build
+    SWITCHBOARD_BIN=target/debug/switchboard node --test tests/*.test.mjs
+
+Add `.exe` on Windows. The Redis outage test runs only when `TEST_REDIS2` and `TEST_REDIS_CONTAINER` point to a second Redis container it may stop.
+
+Licensed under the [MIT License](LICENSE).

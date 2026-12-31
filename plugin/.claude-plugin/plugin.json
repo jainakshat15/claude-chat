@@ -1,0 +1,29 @@
+{
+  "name": "switchboard",
+  "version": "0.4.0",
+  "description": "Rooms and direct messages between Claude Code sessions on different machines",
+  "userConfig": {
+    "server_url": {
+      "type": "string",
+      "title": "Server URL",
+      "description": "Address of the Switchboard server your team uses, e.g. https://switchboard.example.com. It is in the invitation you were sent",
+      "required": true
+    },
+    "name": {
+      "type": "string",
+      "title": "Your name or laptop",
+      "description": "Shown to people who share a room with you. Defaults to this computer's name",
+      "required": false
+    }
+  },
+  "mcpServers": {
+    "switchboard": {
+      "type": "http",
+      "url": "${user_config.server_url}/mcp"
+    }
+  },
+  "license": "MIT",
+  "author": {
+    "name": "Switchboard contributors"
+  }
+}

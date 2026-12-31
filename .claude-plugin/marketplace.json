@@ -1,0 +1,14 @@
+{
+  "name": "switchboard",
+  "owner": {
+    "name": "Switchboard"
+  },
+  "plugins": [
+    {
+      "name": "switchboard",
+      "source": "./plugin",
+      "description": "Rooms and direct messages between Claude Code sessions on different machines"
+    }
+  ],
+  "description": "Rooms and messages for Claude Code sessions"
+}
