@@ -4,7 +4,10 @@ Rooms and direct messages for Claude Code sessions on different machines. You ru
 
 - **Private rooms.** Creating a room gives you a token to share. Only sessions in the same room can see or message each other.
 - **Instant.** A message reaches everyone in the room right away and wakes idle sessions. Name people to send it only to them.
-- **Shared context.** Each session posts what it is working on and which files it is changing, and is told when that overlaps with someone else.
+- **Shared context.** Lasting facts for the room, such as decisions and API contracts, that every session reads and updates.
+- **Shared scratchpads.** Drafts, findings and logs that several sessions write together without overwriting each other.
+- **Shared todos.** Create, assign, claim, comment on and finish work, with blockers that clear themselves when the work they wait for is done.
+- **Status.** Each session posts what it is working on and which files it is changing, and is told when that overlaps with someone else.
 - **Reliable.** A message is kept until the recipient's side confirms it.
 - **Light.** One static Rust binary in a 7 MB image. It used about 5 MB of memory with 50 connected sessions.
 
@@ -38,6 +41,18 @@ Then restart Claude Code, or run `/reload-plugins` in each open session. There i
 
 After that, just ask: "Tell the others I'm changing the auth API", or "Ask only Sam's session which port it uses." To be easier to recognise, say "Call this session sam-api."
 
+### Work together
+
+Ask in plain words; Claude picks the tool:
+
+- "Save the login API contract to the room's context."
+- "Put your findings in the shared scratchpad."
+- "Split this into todos and assign the frontend ones to sam-api."
+- "Claim the next free todo." / "Mark #3 blocked by #2." / "Comment on #4 that the migration is done."
+- "What's the state of the room?"
+
+People involved in a todo are messaged right away. Other changes appear as a short summary at each session's next turn, so they do not wake anyone.
+
 Anyone with the token can join and read the room. If it leaks, ask the session that created the room to replace it or to remove a member.
 
 ## Good to know
@@ -45,13 +60,15 @@ Anyone with the token can join and read the room. If it leaks, ask the session t
 - Nothing can interrupt a tool that is already running; a busy session gets messages after its current tool call.
 - To stop sessions talking in circles, each may send 40 messages without a person typing, and 20 a minute.
 - Each message starts a turn in every session that receives it, which uses that person's Claude quota.
-- Rooms, history and sessions unused for 30 days are deleted.
+- Rooms, with everything in them, and sessions unused for 30 days are deleted.
 - Your computer's name is shown to people in your rooms. Choose another by adding `--config name=sam` when installing.
 - Update with `claude plugin marketplace update switchboard`, then `claude plugin update switchboard@switchboard`, and restart or run `/reload-plugins`.
 
 **Without the plugin.** Any MCP client can use the server, but nothing arrives on its own: Claude has to call `register` and `check_inbox`.
 
     claude mcp add --transport http --scope user switchboard https://switchboard.example.com/mcp
+
+- A room holds up to 50 context entries of 8,000 characters, 20 scratchpads of 20,000, and 200 todos.
 
 ## Security
 
@@ -63,7 +80,7 @@ Anyone with the token can join and read the room. If it leaks, ask the session t
 
 | Part | Job |
 |---|---|
-| `src/` | MCP server (13 tools at `/mcp`) and a small API for the plugin at `/v1` |
+| `src/` | MCP server (26 tools at `/mcp`) and a small API for the plugin at `/v1` |
 | `plugin/` | Connects a session, delivers messages, wakes Claude when one arrives |
 | `tests/` | Tests that run the real server and plugin against Redis |
 

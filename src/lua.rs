@@ -10,11 +10,15 @@
 //!   room:{name}            hash  topic, notes, owner, secret, paused
 //!   room:{name}:members    set   agent ids
 //!   room:{name}:log        zset  seq -> message JSON
+//!   room:{name}:context    hash  entry name -> JSON
+//!   room:{name}:pads       hash  scratchpad name -> JSON
+//!   room:{name}:todos      hash  number -> JSON
+//!   room:{name}:activity   zset  revision -> "revision|agent id|what changed"
 //!   member_of:{id}         set   rooms a session is in
 //!   ip:{what}:{ip}:{hour}  int   per-address limits
 //!   rooms                  zset  name -> last activity (ms)
 //!   dm:{a}:{b}:log         zset  seq -> message JSON (a < b)
-//!   inbox:{id}             zset  seq -> 'U'|'Q' + message JSON
+//!   inbox:{id}             zset  seq -> one marker character + message JSON
 //!   lease:{id}             hash  seq -> lease expiry (ms)
 
 pub const REGISTER: &str = r#"
@@ -69,7 +73,7 @@ local k=P..'room:'..name
 if redis.call('EXISTS',k)==1 then return 'exists' end
 redis.call('ZREMRANGEBYSCORE',P..'rooms','-inf',tonumber(now)-ttl*1000)
 if redis.call('ZCARD',P..'rooms')>=maxrooms then return 'full' end
-redis.call('DEL',k..':members',k..':log')
+redis.call('DEL',k..':members',k..':log',k..':context',k..':pads',k..':todos',k..':activity')
 redis.call('HSET',k,'topic',topic,'notes','','owner',owner,'secret',secret,'paused','0','created',now)
 redis.call('SADD',k..':members',owner)
 redis.call('SADD',P..'member_of:'..owner,name) redis.call('EXPIRE',P..'member_of:'..owner,ttl)
@@ -142,7 +146,7 @@ for _,log in ipairs(logs) do
   redis.call('EXPIRE',log,ttl)
 end
 if room~='' then
-  redis.call('EXPIRE',P..'room:'..room,ttl) redis.call('EXPIRE',P..'room:'..room..':members',ttl)
+  for _,s in ipairs({'',':members',':context',':pads',':todos',':activity'}) do redis.call('EXPIRE',P..'room:'..room..s,ttl) end
   redis.call('ZADD',P..'rooms',now,room)
 end
 local out={'sent',tostring(seq)}
@@ -215,4 +219,51 @@ for i=1,#all,2 do
   end
 end
 return {tostring(n),hi,first}
+"#;
+
+/// Changes one shared item, only if it is still what the caller read. An empty new value deletes it.
+pub const BOARD_CHANGE: &str = r#"
+local P='sb:'
+local room,id,kind,field,old,new,max,ttl,now,what=ARGV[1],ARGV[2],ARGV[3],ARGV[4],ARGV[5],ARGV[6],tonumber(ARGV[7]),ARGV[8],ARGV[9],ARGV[10]
+local k=P..'room:'..room
+if redis.call('SISMEMBER',k..':members',id)==0 or redis.call('EXISTS',k)==0 then return 'not_member' end
+local h=k..':'..kind
+if (redis.call('HGET',h,field) or '')~=old then return 'conflict' end
+if new=='' then redis.call('HDEL',h,field)
+else
+  if old=='' and redis.call('HLEN',h)>=max then return 'full' end
+  redis.call('HSET',h,field,new)
+end
+local rev=redis.call('HINCRBY',k,'rev',1)
+redis.call('ZADD',k..':activity',rev,rev..'|'..id..'|'..what)
+redis.call('ZREMRANGEBYRANK',k..':activity',0,-51)
+for _,s in ipairs({'',':members',':log',':context',':pads',':todos',':activity'}) do redis.call('EXPIRE',k..s,ttl) end
+redis.call('ZADD',P..'rooms',now,room)
+return 'ok'
+"#;
+
+/// What others changed in this session's rooms since it last looked: {room, count, newest lines..., ''} per room.
+pub const BOARD_NEWS: &str = r#"
+local P='sb:'
+local id,max=ARGV[1],tonumber(ARGV[2])
+local out={}
+for _,room in ipairs(redis.call('SMEMBERS',P..'member_of:'..id)) do
+  local k=P..'room:'..room
+  local rev=tonumber(redis.call('HGET',k,'rev') or '0')
+  local seen=tonumber(redis.call('HGET',P..'agent:'..id,'seen:'..room) or '0')
+  if rev>seen and redis.call('SISMEMBER',k..':members',id)==1 then
+    local new={}
+    for _,e in ipairs(redis.call('ZRANGEBYSCORE',k..':activity','('..seen,'+inf')) do
+      local _,_,who,what=string.find(e,'^%d+|([^|]*)|(.*)$')
+      if who and who~=id then new[#new+1]=what end
+    end
+    if #new>0 then
+      out[#out+1]=room out[#out+1]=tostring(#new)
+      for i=math.max(1,#new-max+1),#new do out[#out+1]=new[i] end
+      out[#out+1]=''
+    end
+    redis.call('HSET',P..'agent:'..id,'seen:'..room,rev)
+  end
+end
+return out
 "#;

@@ -413,6 +413,59 @@ impl Store {
         Ok(self.con.clone().hset_multiple(format!("sb:room:{name}"), fields).await?)
     }
 
+    // ---- shared context, scratchpads and todos --------------------------------
+
+    pub async fn board(&self, room: &str, kind: &str) -> Result<HashMap<String, String>> {
+        Ok(self.con.clone().hgetall(format!("sb:room:{room}:{kind}")).await?)
+    }
+
+    pub async fn board_names(&self, room: &str, kind: &str) -> Result<Vec<String>> {
+        let mut n: Vec<String> = self.con.clone().hkeys(format!("sb:room:{room}:{kind}")).await?;
+        n.sort();
+        Ok(n)
+    }
+
+    /// Reserves `n` todo numbers and returns the last. Numbers are never reused.
+    pub async fn board_next_ids(&self, room: &str, n: usize) -> Result<u64> {
+        Ok(self.con.clone().hincr(format!("sb:room:{room}"), "todo_seq", n).await?)
+    }
+
+    /// Reads an item, lets `f` decide the new value (None deletes) and saves it only if
+    /// nobody changed it in between; otherwise tries again with the newer value.
+    pub async fn board_change<T>(
+        &self, room: &str, id: &str, kind: &str, field: &str, max: usize,
+        f: impl Fn(Option<&str>) -> Result<(Option<String>, String, T)>,
+    ) -> Result<T> {
+        for n in 0..25u64 {
+            let cur: Option<String> = self.con.clone().hget(format!("sb:room:{room}:{kind}"), field).await?;
+            let (new, what, out) = f(cur.as_deref())?;
+            let r: String = self.run(lua::BOARD_CHANGE, &[
+                room.into(), id.into(), kind.into(), field.into(), cur.unwrap_or_default(), new.unwrap_or_default(),
+                max.to_string(), self.cfg.ttl().to_string(), now_ms().to_string(), what.replace('\n', " "),
+            ]).await?;
+            match r.as_str() {
+                "ok" => return Ok(out),
+                "full" => return user(format!("this room already has the most it can hold ({max}); delete something first")),
+                "not_member" => return user("this session is no longer in that room"),
+                _ => tokio::time::sleep(Duration::from_millis(5 + now_ms() % 20 + n * 5)).await,
+            }
+        }
+        user("too many sessions are changing this at once; try again in a moment")
+    }
+
+    /// Marks everything in a room as seen, after the session was shown all of it.
+    pub async fn board_seen(&self, id: &str, r: &Room) -> Result<()> {
+        let rev = if r.get("rev").is_empty() { "0" } else { r.get("rev") };
+        self.set(id, &[(&format!("seen:{}", r.name), rev.to_string())]).await
+    }
+
+    /// Room name, number of changes by others since last time, and the latest few.
+    pub async fn board_news(&self, id: &str) -> Result<Vec<(String, u64, Vec<String>)>> {
+        let r: Vec<String> = self.run(lua::BOARD_NEWS, &[id.into(), "6".into()]).await?;
+        Ok(r.split(String::is_empty).filter(|c| c.len() > 2)
+            .map(|c| (c[0].clone(), c[1].parse().unwrap_or(0), c[2..].to_vec())).collect())
+    }
+
     // ---- messages -----------------------------------------------------------
 
     pub async fn send(

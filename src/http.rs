@@ -252,7 +252,14 @@ async fn handle_hook(app: &App, machine: &str, ip: &str, h: Hook) -> Result<Valu
     // Re-evaluate wake-ups: a message may have landed while the session looked busy.
     let _ = st.changed.send(me.id.clone());
     let dropped = if batch.messages.is_empty() { 0 } else { st.take_dropped(&me.id).await? };
-    let text = [intro, render::batch(&batch, dropped)].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n");
+    let mut news = String::new();
+    if create || h.event == "SessionStart" {
+        for (room, n, lines) in st.board_news(&me.id).await? {
+            news += &format!("Switchboard: {n} change{} in room {room} since this session last looked: {}.\n", if n == 1 { "" } else { "s" }, lines.join("; "));
+        }
+        news = news.chars().take(1500).collect();
+    }
+    let text = [intro, news, render::batch(&batch, dropped)].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n");
     tracing::debug!(event = %h.event, source = %h.source, session = %me.name(), delivered = batch.messages.len(), "hook");
     Ok(json!({"session":me.id,"context":text,"ack":batch.messages.iter().map(|m| m.id).collect::<Vec<_>>()}))
 }
@@ -262,14 +269,18 @@ async fn take(st: &Store, me: &Agent, chars: u64) -> Result<Batch, Error> {
 }
 
 async fn introduce(app: &App, me: &Agent) -> Result<String, Error> {
-    let mut rooms = vec![];
+    let (mut rooms, mut shared) = (vec![], String::new());
     for r in app.store.my_rooms(&me.id).await? {
+        if shared.len() < 1200 {
+            shared += &format!(" {}", crate::board::brief(&app.store, me, &r).await?);
+        }
         rooms.push(r.name);
     }
+    let shared = shared.trim_end();
     let rooms = if rooms.is_empty() { "none yet".to_string() } else { rooms.into_iter().take(20).collect::<Vec<_>>().join(", ") };
     Ok(format!(
         "Switchboard can connect this session with Claude sessions on other machines through private rooms. This session is \"{}\" and its handle is {} \
-         (the `session` argument of every Switchboard tool). Rooms joined: {rooms}. Messages from other sessions arrive on their own, right away. rename_session changes this session's name. \
+         (the `session` argument of every Switchboard tool). Rooms joined: {rooms}.{shared} Rooms also share context, scratchpads and todos; room_overview shows them. Messages from other sessions arrive on their own, right away. rename_session changes this session's name. \
          create_room makes a private room and returns a token for the user to share; join_room takes such a token. The handle is private to this session.",
         me.name(), me.id
     ))

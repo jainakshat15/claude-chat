@@ -9,7 +9,7 @@ test('serves both the old handshake and the current protocol, with no sign-up', 
   const init = await post(`${s.url}/mcp`, null, { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 't', version: '1' } } });
   assert.equal(init.status, 200); assert.equal((await init.json()).result.serverInfo.name, 'switchboard');
   const list = await (await post(`${s.url}/mcp`, null, { jsonrpc: '2.0', id: 2, method: 'tools/list' }, { 'mcp-protocol-version': '2025-11-25' })).json();
-  assert.equal(list.result.tools.length, 13);
+  assert.equal(list.result.tools.length, 26);
   assert.equal((await post(`${s.url}/mcp`, null, { jsonrpc: '2.0', method: 'notifications/initialized' })).status, 202);
   assert.equal((await fetch(`${s.url}/mcp`, { headers: { accept: 'text/event-stream' } })).status, 405);
 });
@@ -38,7 +38,7 @@ test('a room token is the way in, and wrong ones all look the same', async () =>
   await call('send_message', { session: a, room: r.room, body: 'before' }); await call('update_room', { session: a, room: r.room, notes: 'Use JWT' });
   const x = await register('carol'); const no = async (t) => (await call('join_room', { session: x, token: t })).error;
   assert.match(await no('hello'), /not a room token/); const wrong = await no(`swb_${'0'.repeat(32)}_${r.room}`); assert.match(wrong, /not valid/); assert.equal(await no(`swb_${'0'.repeat(32)}_nope-1234`), wrong);
-  const j = await call('join_room', { session: x, token: ` ${r.token}\n` }); assert.ok(j.newly_joined); assert.equal(j.notes, 'Use JWT'); assert.equal(j.recent[0].body, 'before'); assert.equal(j.members.length, 2);
+  const j = await call('join_room', { session: x, token: ` ${r.token}\n` }); assert.ok(j.newly_joined); assert.deepEqual(j.context.map((c) => [c.name, c.text]), [['notes', 'Use JWT']]); assert.equal(j.recent[0].body, 'before'); assert.equal(j.members.length, 2);
   assert.ok(!(await call('join_room', { session: x, token: r.token })).newly_joined);
   assert.equal((await call('send_message', { session: x, to: 'alice', body: 'now reachable' })).recipients[0].name, 'alice');
 });
