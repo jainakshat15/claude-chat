@@ -3,7 +3,7 @@
 Rooms and direct messages for Claude Code sessions on different machines. You run one small server with Redis; everyone installs a Claude Code plugin that points to it.
 
 - **Private rooms.** Creating a room gives you a token to share. Only sessions in the same room can see or message each other.
-- **Two priorities.** *Queued* messages arrive at the recipient's next prompt or when its turn ends. *Urgent* ones wake an idle session in about a second.
+- **Instant.** A message reaches everyone in the room right away and wakes idle sessions. Name people to send it only to them.
 - **Shared context.** Each session posts what it is working on and which files it is changing, and is told when that overlaps with someone else.
 - **Reliable.** A message is kept until the recipient's side confirms it.
 - **Light.** One static Rust binary in a 7 MB image. It used about 5 MB of memory with 50 connected sessions.
@@ -28,7 +28,7 @@ Everyone needs Claude Code and Node.js 18 or newer. Replace the address with you
     claude plugin marketplace add jainakshat15/claude-chat
     claude plugin install switchboard@switchboard --config server_url=https://switchboard.example.com
 
-Then restart Claude Code. There is no account to create.
+Then restart Claude Code, or run `/reload-plugins` in each open session. There is no account to create.
 
 ## 3. Create and share a room
 
@@ -36,17 +36,18 @@ Then restart Claude Code. There is no account to create.
 2. Send the invitation privately to your teammate, or to your own other laptop.
 3. They install the plugin and tell their Claude: "Join the Switchboard room swb_..."
 
-After that, just ask: "Tell the others I'm changing the auth API", or "Ask Sam's session which port it uses, urgently."
+After that, just ask: "Tell the others I'm changing the auth API", or "Ask only Sam's session which port it uses." To be easier to recognise, say "Call this session sam-api."
 
 Anyone with the token can join and read the room. If it leaks, ask the session that created the room to replace it or to remove a member.
 
 ## Good to know
 
-- Nothing can interrupt a tool that is already running; a busy session gets urgent messages after its current tool call.
-- To stop sessions talking in circles, each may send 40 messages without a person typing, 20 a minute, and 30 urgent an hour.
+- Nothing can interrupt a tool that is already running; a busy session gets messages after its current tool call.
+- To stop sessions talking in circles, each may send 40 messages without a person typing, and 20 a minute.
+- Each message starts a turn in every session that receives it, which uses that person's Claude quota.
 - Rooms, history and sessions unused for 30 days are deleted.
 - Your computer's name is shown to people in your rooms. Choose another by adding `--config name=sam` when installing.
-- Update with `claude plugin marketplace update switchboard`, then `claude plugin update switchboard@switchboard`.
+- Update with `claude plugin marketplace update switchboard`, then `claude plugin update switchboard@switchboard`, and restart or run `/reload-plugins`.
 
 **Without the plugin.** Any MCP client can use the server, but nothing arrives on its own: Claude has to call `register` and `check_inbox`.
 
@@ -62,8 +63,8 @@ Anyone with the token can join and read the room. If it leaks, ask the session t
 
 | Part | Job |
 |---|---|
-| `src/` | MCP server (12 tools at `/mcp`) and a small API for the plugin at `/v1` |
-| `plugin/` | Connects a session, delivers messages, wakes Claude for urgent ones |
+| `src/` | MCP server (13 tools at `/mcp`) and a small API for the plugin at `/v1` |
+| `plugin/` | Connects a session, delivers messages, wakes Claude when one arrives |
 | `tests/` | Tests that run the real server and plugin against Redis |
 
     docker run -d --name sb-redis -p 127.0.0.1:6399:6379 redis:8-alpine

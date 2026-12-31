@@ -11,6 +11,18 @@
               "${CLAUDE_PLUGIN_ROOT}/scripts/hook.mjs"
             ],
             "timeout": 10
+          },
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/scripts/listen.mjs",
+              "${CLAUDE_PLUGIN_DATA}",
+              "--hook"
+            ],
+            "async": true,
+            "asyncRewake": true,
+            "timeout": 86400
           }
         ]
       }
@@ -25,6 +37,18 @@
               "${CLAUDE_PLUGIN_ROOT}/scripts/hook.mjs"
             ],
             "timeout": 10
+          },
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/scripts/listen.mjs",
+              "${CLAUDE_PLUGIN_DATA}",
+              "--hook"
+            ],
+            "async": true,
+            "asyncRewake": true,
+            "timeout": 86400
           }
         ]
       }
@@ -53,6 +77,18 @@
               "${CLAUDE_PLUGIN_ROOT}/scripts/hook.mjs"
             ],
             "timeout": 10
+          },
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/scripts/listen.mjs",
+              "${CLAUDE_PLUGIN_DATA}",
+              "--hook"
+            ],
+            "async": true,
+            "asyncRewake": true,
+            "timeout": 86400
           }
         ]
       }

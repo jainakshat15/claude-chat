@@ -33,7 +33,7 @@ const seenCursor = (input) => {
 
 const prune = (dir) => {
   for (const f of readdirSync(dir)) {
-    if (!/^session-\d+\.json$|\.tmp$/.test(f)) continue;
+    if (!/^(session|listener)-\d+\.json$|\.tmp$/.test(f)) continue;
     const p = join(dir, f);
     if (Date.now() - statSync(p).mtimeMs > 14 * 86_400_000) unlinkSync(p);
   }

@@ -12,8 +12,6 @@ pub struct Config {
     pub public_url: String,
     /// Messages one session may send per minute.
     pub per_minute: u64,
-    /// Urgent messages one session may send per hour.
-    pub urgent_per_hour: u64,
     /// Messages one session may send without a person typing (loop guard).
     pub max_unattended: u64,
     pub inbox_cap: u64,
@@ -47,7 +45,6 @@ impl Config {
             redis_ca_file: var("REDIS_CA_FILE", String::new())?,
             public_url: var("PUBLIC_URL", String::new())?.trim_end_matches('/').to_string(),
             per_minute: var("MAX_MESSAGES_PER_MINUTE", 20)?,
-            urgent_per_hour: var("MAX_URGENT_PER_HOUR", 30)?,
             max_unattended: var("MAX_UNATTENDED_MESSAGES", 40)?,
             inbox_cap: var("MAX_INBOX", 200)?,
             log_cap: var("MAX_HISTORY", 1000)?,

@@ -18,7 +18,7 @@ export const paths = (dir) => {
   mkdirSync(dir, { recursive: true });
   // CLAUDE_PID is the Claude Code process, shared by its hooks and its monitor.
   const pid = process.env.CLAUDE_PID || String(process.ppid);
-  return { key: join(dir, 'install.json'), session: join(dir, `session-${pid}.json`), down: join(dir, 'down.json') };
+  return { key: join(dir, 'install.json'), session: join(dir, `session-${pid}.json`), listener: join(dir, `listener-${pid}.json`), down: join(dir, 'down.json') };
 };
 
 /** A random key this install makes for itself; it only links this install's requests together. */

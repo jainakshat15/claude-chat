@@ -25,7 +25,7 @@ use crate::{
 
 /// How long a hook has to confirm it handed messages to Claude before they are offered again.
 const HOOK_LEASE: Duration = Duration::from_secs(30);
-/// A busy session gets urgent messages from its hooks; after this long it is nudged anyway.
+/// A busy session gets messages from its hooks; after this long it is nudged anyway.
 const BUSY_GRACE_MS: u64 = 90_000;
 const RENOTIFY: Duration = Duration::from_secs(300);
 const MAX_REPEATS: u32 = 2;
@@ -207,7 +207,7 @@ async fn handle_hook(app: &App, machine: &str, ip: &str, h: Hook) -> Result<Valu
             f.push(("streak", "0".into()));
             // Resume, clear and compact all lose the earlier introduction.
             intro = introduce(app, &me).await?;
-            take(st, &me, false, 7000).await?
+            take(st, &me, 7000).await?
         }
         "UserPromptSubmit" => {
             f.push(("busy", "1".into()));
@@ -218,18 +218,18 @@ async fn handle_hook(app: &App, machine: &str, ip: &str, h: Hook) -> Result<Valu
             if created {
                 intro = introduce(app, &me).await?;
             }
-            take(st, &me, false, 7000).await?
+            take(st, &me, 7000).await?
         }
         "PostToolBatch" => {
             if !me.busy() || me.num("streak") > 0 {
                 f.push(("busy", "1".into()));
                 f.push(("streak", "0".into()));
             }
-            take(st, &me, true, 8500).await?
+            take(st, &me, 8500).await?
         }
         "Stop" => {
             let streak = me.num("streak");
-            let b = if streak < MAX_STOP_STREAK { take(st, &me, false, 8500).await? } else { empty };
+            let b = if streak < MAX_STOP_STREAK { take(st, &me, 8500).await? } else { empty };
             if b.messages.is_empty() {
                 f.push(("busy", "0".into()));
                 f.push(("streak", "0".into()));
@@ -257,8 +257,8 @@ async fn handle_hook(app: &App, machine: &str, ip: &str, h: Hook) -> Result<Valu
     Ok(json!({"session":me.id,"context":text,"ack":batch.messages.iter().map(|m| m.id).collect::<Vec<_>>()}))
 }
 
-async fn take(st: &Store, me: &Agent, urgent_only: bool, chars: u64) -> Result<Batch, Error> {
-    st.take(&me.id, HOOK_LEASE, urgent_only, 20, chars).await
+async fn take(st: &Store, me: &Agent, chars: u64) -> Result<Batch, Error> {
+    st.take(&me.id, HOOK_LEASE, 20, chars).await
 }
 
 async fn introduce(app: &App, me: &Agent) -> Result<String, Error> {
@@ -269,7 +269,7 @@ async fn introduce(app: &App, me: &Agent) -> Result<String, Error> {
     let rooms = if rooms.is_empty() { "none yet".to_string() } else { rooms.into_iter().take(20).collect::<Vec<_>>().join(", ") };
     Ok(format!(
         "Switchboard can connect this session with Claude sessions on other machines through private rooms. This session is \"{}\" and its handle is {} \
-         (the `session` argument of every Switchboard tool). Rooms joined: {rooms}. Messages from other sessions arrive on their own. \
+         (the `session` argument of every Switchboard tool). Rooms joined: {rooms}. Messages from other sessions arrive on their own, right away. rename_session changes this session's name. \
          create_room makes a private room and returns a token for the user to share; join_room takes such a token. The handle is private to this session.",
         me.name(), me.id
     ))
@@ -383,20 +383,20 @@ impl Live {
         let Some((me, _)) = st.register(&self.machine, &self.sid, "", "x", false).await? else { return Ok(None) };
         self.seat.sit(&me.id);
         let p = st.pending(&me.id).await?;
-        let Some(first) = p.first.filter(|_| p.urgent > 0) else { return Ok(None) };
+        let Some(first) = p.first else { return Ok(None) };
         if me.busy() && now_ms().saturating_sub(first.at) < BUSY_GRACE_MS {
             return Ok(None);
         }
-        let fresh = p.max_urgent > self.notified;
+        let fresh = p.newest > self.notified;
         if !fresh && (self.repeats >= MAX_REPEATS || self.at.elapsed() < RENOTIFY) {
             return Ok(None);
         }
         self.repeats = if fresh { 0 } else { self.repeats + 1 };
-        self.notified = p.max_urgent;
+        self.notified = p.newest;
         self.at = Instant::now();
-        // Metadata only: the text itself is delivered, wrapped and labelled, by the prompt hook.
+        // `urgent` is what plugins before 0.5 read. Metadata only: the text itself is delivered, wrapped and labelled, by the prompt hook.
         let place = first.room.map(|r| format!(" in room {r}")).unwrap_or_default();
-        let data = json!({"urgent":p.urgent,"queued":p.queued,"from":first.from,"place":place});
-        Ok(Some(Event::default().event("wake").id(p.max_urgent.to_string()).data(data.to_string())))
+        let data = json!({"waiting":p.waiting,"urgent":p.waiting,"from":first.from,"place":place});
+        Ok(Some(Event::default().event("wake").id(p.newest.to_string()).data(data.to_string())))
     }
 }

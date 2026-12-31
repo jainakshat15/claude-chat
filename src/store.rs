@@ -29,7 +29,6 @@ pub struct Message {
     pub room: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to: Option<String>,
-    pub priority: String,
     pub body: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<u64>,
@@ -70,15 +69,16 @@ impl Agent {
 }
 
 pub struct Pending {
-    pub urgent: u64,
-    pub queued: u64,
-    pub max_urgent: u64,
+    pub waiting: u64,
+    pub newest: u64,
     pub first: Option<Message>,
 }
 
 pub enum Dest {
+    /// Everyone in the room.
     Room(String),
-    Agent(String),
+    /// Only these session ids.
+    Agents(Vec<String>),
 }
 
 pub struct Sent {
@@ -416,28 +416,27 @@ impl Store {
     // ---- messages -----------------------------------------------------------
 
     pub async fn send(
-        &self, from: &Agent, dest: &Dest, msg: &Message, key: Option<&str>, mentions: &[String],
+        &self, from: &Agent, dest: &Dest, msg: &Message, key: Option<&str>,
     ) -> Result<Sent> {
-        let urgent = msg.priority == "urgent";
-        let (kind, to) = match dest {
-            Dest::Room(r) => ("room", r),
-            Dest::Agent(a) => ("dm", a),
+        let (room, only) = match dest {
+            Dest::Room(r) => (r.as_str(), &[][..]),
+            Dest::Agents(a) => ("", a.as_slice()),
         };
         // An explicit key makes retries safe for a day. Without one, an identical
         // message to the same place within a minute is treated as a retry.
         let (dedupe, dedupe_ttl) = match key {
             Some(k) => (sha(&format!("k|{k}")), 86_400),
-            None => (sha(&format!("b|{kind}|{to}|{}|{}", msg.priority, msg.body)), 60),
+            None => (sha(&format!("b|{room}|{}|{}", only.join(","), msg.body)), 60),
         };
         let c = &self.cfg;
         let mut args = vec![
-            from.id.clone(), kind.into(), to.clone(),
+            from.id.clone(), room.into(),
             serde_json::to_string(msg).expect("messages always serialise"),
-            (urgent as u8).to_string(), dedupe, dedupe_ttl.to_string(), msg.at.to_string(),
-            c.per_minute.to_string(), c.urgent_per_hour.to_string(), c.max_unattended.to_string(),
+            dedupe, dedupe_ttl.to_string(), msg.at.to_string(),
+            c.per_minute.to_string(), c.max_unattended.to_string(),
             c.inbox_cap.to_string(), c.log_cap.to_string(), c.ttl().to_string(),
         ];
-        args.extend(mentions.iter().cloned());
+        args.extend(only.iter().cloned());
         let r: Vec<String> = self.run(lua::SEND, &args).await?;
         let id = r[1].parse().unwrap_or(0);
         match r[0].as_str() {
@@ -453,19 +452,17 @@ impl Store {
             "not_member" => user("you are not in that room. Call join_room first"),
             "paused" => user("this room is paused, so nothing was sent. A member can resume it with update_room"),
             "rate" => user(format!("rate limit: at most {} messages a minute. Combine updates into one message", c.per_minute)),
-            "urgent_quota" => user(format!(
-                "urgent limit reached ({} an hour), so nothing was sent. Send it with priority \"queued\" instead", c.urgent_per_hour)),
             _ => user(format!(
                 "loop guard: this session has sent {} messages with no input from its user, so nothing was sent. \
                  Stop messaging, summarise the discussion for your user and let them decide how to continue", c.max_unattended)),
         }
     }
 
-    pub async fn take(&self, id: &str, lease: Duration, urgent_only: bool, max_n: u64, max_chars: u64) -> Result<Batch> {
+    pub async fn take(&self, id: &str, lease: Duration, max_n: u64, max_chars: u64) -> Result<Batch> {
         let r: Vec<String> = self
             .run(lua::TAKE, &[
                 id.into(), now_ms().to_string(), lease.as_millis().to_string(),
-                (urgent_only as u8).to_string(), max_n.to_string(), max_chars.to_string(),
+                max_n.to_string(), max_chars.to_string(),
             ])
             .await?;
         let mut messages = vec![];
@@ -490,10 +487,9 @@ impl Store {
     pub async fn pending(&self, id: &str) -> Result<Pending> {
         let r: Vec<String> = self.run(lua::PENDING, &[id.into(), now_ms().to_string()]).await?;
         Ok(Pending {
-            urgent: r[0].parse().unwrap_or(0),
-            queued: r[1].parse().unwrap_or(0),
-            max_urgent: r[2].parse().unwrap_or(0),
-            first: serde_json::from_str(&r[3]).ok(),
+            waiting: r[0].parse().unwrap_or(0),
+            newest: r[1].parse().unwrap_or(0),
+            first: serde_json::from_str(&r[2]).ok(),
         })
     }
 

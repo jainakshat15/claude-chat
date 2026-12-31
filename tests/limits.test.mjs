@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { start, call, register, room, post, hook, listen, until, uuid, sleep, ack } from './helpers.mjs';
 let s, A, B;
-const env = { MAX_MESSAGES_PER_MINUTE: '1000', MAX_URGENT_PER_HOUR: '2', MAX_UNATTENDED_MESSAGES: '5', MAX_INBOX: '3' };
+const env = { MAX_MESSAGES_PER_MINUTE: '1000', MAX_UNATTENDED_MESSAGES: '5', MAX_INBOX: '3' };
 before(async () => { s = await start({ db: 3, port: 18103, env }); A = s.token('laptop-a'); B = s.token('laptop-b'); });
 after(() => s.down());
 const plug = async (token, repo) => { const sid = uuid(); const r = await hook(s, token, { event: 'UserPromptSubmit', session_id: sid, human: true, repo, label: token === A ? 'laptop-a' : 'laptop-b' }); await hook(s, token, { event: 'Stop', session_id: sid }); return { sid, me: r.session }; };
@@ -15,10 +15,6 @@ test('the loop guard stops unattended chatter until a person types', async () =>
   await hook(s, A, { event: 'UserPromptSubmit', session_id: x.sid, human: false }); assert.match((await go(6)).error, /loop guard/);
   await hook(s, A, { event: 'UserPromptSubmit', session_id: x.sid, human: true }); assert.ok((await go(7)).id);
 });
-test('urgent quota refuses clearly and queued still works', async () => {
-  const x = await plug(A, 'o/urg'); await room(s, x.me, 'pair', await register(s, B, 'peer2')); const go = (b, priority) => call(s, A, 'send_message', { session: x.me, to: 'peer2', body: b, priority });
-  await go('1', 'urgent'); await go('2', 'urgent'); assert.match((await go('3', 'urgent')).error, /urgent limit/); assert.ok((await go('3', 'queued')).id);
-});
 test('a full inbox drops the oldest and says so', async () => {
   const x = await plug(A, 'o/full'); const y = await plug(B, 'o/full'); await room(s, x.me, 'pair', y.me);
   for (let i = 0; i < 5; i++) await call(s, A, 'send_message', { session: x.me, to: 'laptop-b-full', body: `n${i}` });
@@ -26,7 +22,7 @@ test('a full inbox drops the oldest and says so', async () => {
 });
 test('a server restart loses nothing and streams resume', async () => {
   const x = await plug(A, 'o/re'); const y = await plug(B, 'o/re'); await room(s, x.me, 'pair', y.me); const l = await listen(s, B, y.sid);
-  await call(s, A, 'send_message', { session: x.me, to: 'laptop-b-re', body: 'before restart', priority: 'urgent' }); assert.ok(await until(() => l.wakes.length === 1));
+  await call(s, A, 'send_message', { session: x.me, to: 'laptop-b-re', body: 'before restart' }); assert.ok(await until(() => l.wakes.length === 1));
   await s.down(); assert.ok(await until(() => l.ended)); await s.up();
   const l2 = await listen(s, B, y.sid); assert.ok(await until(() => l2.wakes.length === 1), 'still pending, so announced again');
   assert.match((await hook(s, B, { event: 'UserPromptSubmit', session_id: y.sid })).context, /before restart/); l2.close();

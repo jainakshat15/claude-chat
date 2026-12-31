@@ -99,18 +99,17 @@ return 'joined'
 /// Returns {status, seq, recipient ids...}. Nothing is written unless every check passes.
 pub const SEND: &str = r#"
 local P='sb:'
-local from,kind,dest,msg,urgent,dedupe,dedupe_ttl,now=ARGV[1],ARGV[2],ARGV[3],ARGV[4],ARGV[5],ARGV[6],ARGV[7],ARGV[8]
-local per_min,urg_hour,auto_max,cap,log_cap,ttl=tonumber(ARGV[9]),tonumber(ARGV[10]),tonumber(ARGV[11]),tonumber(ARGV[12]),tonumber(ARGV[13]),tonumber(ARGV[14])
-local mention={} local mentions=0
-for i=15,#ARGV do mention[ARGV[i]]=true mentions=mentions+1 end
+local from,room,msg,dedupe,dedupe_ttl,now=ARGV[1],ARGV[2],ARGV[3],ARGV[4],ARGV[5],ARGV[6]
+local per_min,auto_max,cap,log_cap,ttl=tonumber(ARGV[7]),tonumber(ARGV[8]),tonumber(ARGV[9]),tonumber(ARGV[10]),tonumber(ARGV[11])
+-- ARGV[12...]: the only recipients, when the message is not for a whole room.
 
 local dk=P..'dedupe:'..from..':'..dedupe
 local prev=redis.call('GET',dk)
 if prev then return {'duplicate',prev} end
 
-local recips,log={}
-if kind=='room' then
-  local k=P..'room:'..dest
+local recips,logs={},{}
+if room~='' then
+  local k=P..'room:'..room
   if redis.call('EXISTS',k)==0 then return {'missing','0'} end
   if redis.call('SISMEMBER',k..':members',from)==0 then return {'not_member','0'} end
   if redis.call('HGET',k,'paused')=='1' then return {'paused','0'} end
@@ -118,37 +117,38 @@ if kind=='room' then
     if redis.call('EXISTS',P..'agent:'..m)==0 then redis.call('SREM',k..':members',m)
     elseif m~=from then recips[#recips+1]=m end
   end
-  log=k..':log'
+  logs[1]=k..':log'
 else
-  if redis.call('EXISTS',P..'agent:'..dest)==0 then return {'missing','0'} end
-  recips[1]=dest
-  local a,b=from,dest if b<a then a,b=b,a end
-  log=P..'dm:'..a..':'..b..':log'
+  for i=12,#ARGV do
+    local r=ARGV[i]
+    if redis.call('EXISTS',P..'agent:'..r)==0 then return {'missing','0'} end
+    recips[#recips+1]=r
+    local a,b=from,r if b<a then a,b=b,a end
+    logs[#logs+1]=P..'dm:'..a..':'..b..':log'
+  end
 end
 
-local minute=math.floor(tonumber(now)/60000) local hour=math.floor(tonumber(now)/3600000)
-local rk,uk,ak=P..'rate:'..from..':'..minute,P..'urgent:'..from..':'..hour,P..'auto:'..from
+local rk,ak=P..'rate:'..from..':'..math.floor(tonumber(now)/60000),P..'auto:'..from
 if tonumber(redis.call('GET',rk) or '0')>=per_min then return {'rate','0'} end
-if urgent=='1' and tonumber(redis.call('GET',uk) or '0')>=urg_hour then return {'urgent_quota','0'} end
 if tonumber(redis.call('GET',ak) or '0')>=auto_max then return {'loop','0'} end
 redis.call('INCR',rk) redis.call('EXPIRE',rk,120)
-if urgent=='1' then redis.call('INCR',uk) redis.call('EXPIRE',uk,7200) end
 redis.call('INCR',ak) redis.call('EXPIRE',ak,3600)
 
 local seq=redis.call('INCR',P..'seq')
 redis.call('SET',dk,seq,'EX',dedupe_ttl)
-redis.call('ZADD',log,seq,msg)
-redis.call('ZREMRANGEBYRANK',log,0,-(log_cap+1))
-redis.call('EXPIRE',log,ttl)
-if kind=='room' then
-  redis.call('EXPIRE',P..'room:'..dest,ttl) redis.call('EXPIRE',P..'room:'..dest..':members',ttl)
-  redis.call('ZADD',P..'rooms',now,dest)
+for _,log in ipairs(logs) do
+  redis.call('ZADD',log,seq,msg)
+  redis.call('ZREMRANGEBYRANK',log,0,-(log_cap+1))
+  redis.call('EXPIRE',log,ttl)
+end
+if room~='' then
+  redis.call('EXPIRE',P..'room:'..room,ttl) redis.call('EXPIRE',P..'room:'..room..':members',ttl)
+  redis.call('ZADD',P..'rooms',now,room)
 end
 local out={'sent',tostring(seq)}
 for _,r in ipairs(recips) do
   local ik=P..'inbox:'..r
-  local flag='Q' if urgent=='1' and (mentions==0 or mention[r]) then flag='U' end
-  redis.call('ZADD',ik,seq,flag..msg)
+  redis.call('ZADD',ik,seq,'M'..msg)
   local over=redis.call('ZCARD',ik)-cap
   if over>0 then
     redis.call('ZREMRANGEBYRANK',ik,0,over-1)
@@ -164,27 +164,21 @@ return out
 /// A lease that is never acknowledged expires and the message is delivered again.
 pub const TAKE: &str = r#"
 local P='sb:'
-local id,now,lease,urgent_only,max_n,max_chars=ARGV[1],tonumber(ARGV[2]),tonumber(ARGV[3]),ARGV[4],tonumber(ARGV[5]),tonumber(ARGV[6])
+local id,now,lease,max_n,max_chars=ARGV[1],tonumber(ARGV[2]),tonumber(ARGV[3]),tonumber(ARGV[4]),tonumber(ARGV[5])
 local ik,lk=P..'inbox:'..id,P..'lease:'..id
 local all=redis.call('ZRANGE',ik,0,-1,'WITHSCORES')
 local out={'0'} local used,n,waiting=0,0,0
-for pass=1,2 do
-  local flag=(pass==1) and 'U' or 'Q'
-  if pass==1 or urgent_only=='0' then
-    for i=1,#all,2 do
-      local m,seq=all[i],all[i+1]
-      if string.sub(m,1,1)==flag then
-        local l=tonumber(redis.call('HGET',lk,seq) or '0')
-        if l<=now then
-          local len=#m+220
-          if n<max_n and (n==0 or used+len<=max_chars) then
-            used=used+len n=n+1
-            redis.call('HSET',lk,seq,now+lease)
-            out[#out+1]=seq out[#out+1]=m out[#out+1]=(l>0) and '1' or '0'
-          else waiting=waiting+1 end
-        end
-      end
-    end
+-- Oldest first. The first character of an entry is a type marker and not part of the message.
+for i=1,#all,2 do
+  local m,seq=all[i],all[i+1]
+  local l=tonumber(redis.call('HGET',lk,seq) or '0')
+  if l<=now then
+    local len=#m+220
+    if waiting==0 and n<max_n and (n==0 or used+len<=max_chars) then
+      used=used+len n=n+1
+      redis.call('HSET',lk,seq,now+lease)
+      out[#out+1]=seq out[#out+1]=m out[#out+1]=(l>0) and '1' or '0'
+    else waiting=waiting+1 end
   end
 end
 if n>0 then redis.call('EXPIRE',lk,2592000) end
@@ -207,18 +201,18 @@ for i=3,#ARGV do drop(ARGV[i]) end
 return n
 "#;
 
-/// {urgent unleased, queued unleased, highest urgent seq, lowest urgent seq's message}
+/// {waiting and unleased, highest such seq, oldest such message}
 pub const PENDING: &str = r#"
 local P='sb:'
 local id,now=ARGV[1],tonumber(ARGV[2])
 local all=redis.call('ZRANGE',P..'inbox:'..id,0,-1,'WITHSCORES')
-local u,q,hi,first=0,0,'0',''
+local n,hi,first=0,'0',''
 for i=1,#all,2 do
   local l=tonumber(redis.call('HGET',P..'lease:'..id,all[i+1]) or '0')
   if l<=now then
-    if string.sub(all[i],1,1)=='U' then u=u+1 hi=all[i+1] if first=='' then first=string.sub(all[i],2) end
-    else q=q+1 end
+    n=n+1 hi=all[i+1]
+    if first=='' then first=string.sub(all[i],2) end
   end
 end
-return {tostring(u),tostring(q),hi,first}
+return {tostring(n),hi,first}
 "#;

@@ -54,7 +54,7 @@ Redis on the same machine must also accept connections from Docker, not only fro
 Remove `https` from `COMPOSE_PROFILES`. The server listens on `127.0.0.1:8080`; change the port with `PORT`. Your proxy must:
 
 - serve HTTPS,
-- pass responses through without buffering, because urgent messages use a long-lived stream,
+- pass responses through without buffering, because messages are announced over a long-lived stream,
 - allow connections to stay open for at least 5 minutes,
 - add the client's address to the end of `X-Forwarded-For`, which the per-address limits use.
 
@@ -91,7 +91,6 @@ Set these in `.env`, or as environment variables without Docker. An empty value 
 | `REDIS_CA_FILE` | none | Private certificate authority for `rediss://` |
 | `PUBLIC_URL` | the address each request used | Address put into invitations |
 | `MAX_MESSAGES_PER_MINUTE` | 20 | Messages per session |
-| `MAX_URGENT_PER_HOUR` | 30 | Urgent messages per session |
 | `MAX_UNATTENDED_MESSAGES` | 40 | Messages per session without a person typing |
 | `MAX_MESSAGE_CHARS` | 6000 | Message length, at most 8000 |
 | `MAX_INBOX` | 200 | Undelivered messages kept per session |
@@ -112,7 +111,7 @@ With Node.js 18 or newer, from this folder:
 
     node tests/smoke.mjs https://your-domain
 
-It creates two sessions and a room, sends an urgent message, and confirms delivery.
+It creates two sessions and a room, sends a message, and confirms delivery.
 
 ## Run it
 
@@ -129,6 +128,6 @@ It creates two sessions and a room, sends an urgent message, and confirms delive
 | "Switchboard has no server address yet" | Run `/plugin configure switchboard@switchboard` in Claude Code and enter the address |
 | "Switchboard is offline" | Open `https://your-domain/healthz`. If it fails, read the server's logs |
 | Server exits with "REDIS_URL is not a valid..." | Check the address, and write special characters in the password in URL form |
-| Queued messages arrive but urgent ones do not wake Claude | Your proxy is buffering. Turn buffering off |
+| Messages arrive only when you type | Run `/reload-plugins` or restart Claude Code. If it affects everyone, your proxy is buffering: turn buffering off |
 | "too many new sessions from this network" | Raise `MAX_SESSIONS_PER_IP_HOUR` |
 | Certificate errors at first start | Check that the domain points at the machine and ports 80 and 443 are open |

@@ -33,9 +33,9 @@ pub fn message(d: &Delivered) -> String {
     let mut a = format!("id=\"{}\" from=\"{}\"", d.id, m.from);
     match &m.room {
         Some(r) => a += &format!(" room=\"{r}\""),
-        None => a += " direct=\"true\"",
+        None => a += &format!(" to=\"{}\"", m.to.as_deref().unwrap_or("you")),
     }
-    a += &format!(" priority=\"{}\" sent=\"{}\"", m.priority, ago(m.at));
+    a += &format!(" sent=\"{}\"", ago(m.at));
     if let Some(r) = m.reply_to {
         a += &format!(" reply_to=\"{r}\"");
     }

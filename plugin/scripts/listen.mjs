@@ -1,10 +1,16 @@
-// Lives as long as the session. Holds one outbound stream to the server and
-// prints a line when an urgent message is waiting; Claude Code turns that line
-// into a new turn, and the prompt hook then delivers the message itself.
-import { cleanUrl, paths, read } from './common.mjs';
+// Holds one outbound stream to the server and tells Claude Code when a message is
+// waiting; that starts a new turn, and the prompt hook then delivers the text.
+//
+// It runs in one of two ways. As the plugin's monitor it lives as long as the
+// session. But Claude Code starts monitors only when a session starts, so a session
+// that was already open when the plugin was installed has none. For those, hooks.json
+// also runs it with --hook: it steps aside if a listener exists, and otherwise wakes
+// Claude by exiting with code 2.
+import { cleanUrl, paths, read, write } from './common.mjs';
 
 const dir = process.argv[2];
 const p = paths(dir);
+const asHook = process.argv[3] === '--hook';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const settings = () => read(p.session) ?? {};
 // Changes after /clear, an in-app resume, or new plugin settings.
@@ -18,11 +24,40 @@ if (owner) setInterval(() => {
 }, 10_000).unref();
 
 let last = '';
+// One listener per session. Whoever holds this file refreshes it; the monitor always wins.
+const claim = () => write(p.listener, { pid: process.pid, at: Date.now(), last });
+const other = () => {
+  const o = read(p.listener);
+  return o && o.pid !== process.pid && Date.now() - o.at < 15_000 ? o : null;
+};
+if (asHook) {
+  let raw = '';
+  for await (const c of process.stdin) raw += c;
+  let input = {};
+  try { input = JSON.parse(raw); } catch { /* treated as no input */ }
+  if (!input.session_id || input.agent_id) process.exit(0);
+  await sleep(1500); // Lets the monitor, and the hook that saves the session id, go first.
+  if (other()) process.exit(0);
+  last = read(p.listener)?.last ?? '';
+  claim();
+  await sleep(300);
+  if (other()) process.exit(0); // Two started together; the last to write stays.
+} else claim();
+setInterval(() => {
+  if (asHook && other()) process.exit(0);
+  try { claim(); } catch { /* disk trouble must not stop delivery */ }
+}, 5000).unref();
+
 const announce = (data) => {
   const d = JSON.parse(data);
-  const n = Number(d.urgent) || 1;
+  const n = Number(d.waiting) || 1;
   const clean = (s) => String(s ?? '').replace(/[^\w \-]/g, '').slice(0, 80);
-  console.log(`Switchboard: ${n} urgent message${n === 1 ? '' : 's'} waiting, first from ${clean(d.from)}${clean(d.place) ? ` ${clean(d.place).trim()}` : ''}. The text is delivered with this notification; if it is not, call check_inbox.`);
+  const line = `Switchboard: ${n} message${n === 1 ? '' : 's'} waiting, first from ${clean(d.from)}${clean(d.place) ? ` ${clean(d.place).trim()}` : ''}. The text is delivered with this notification; if it is not, call check_inbox.`;
+  if (!asHook) { console.log(line); return; }
+  try { claim(); } catch { /* only means it may be announced again */ }
+  // Free the place, so the hook at the end of the coming turn starts a new listener.
+  write(p.listener, { pid: 0, at: 0, last });
+  process.stderr.write(line, () => process.exit(2));
 };
 
 const listen = async (cfg) => {

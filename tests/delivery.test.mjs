@@ -14,30 +14,29 @@ const session = async () => {
   return { sid, name, me: r.session, intro: r.context };
 };
 const ev = (x, event, more = {}) => hook(s, B, { event, session_id: x.sid, ...more });
-const send = (to, body, priority = 'queued', more = {}) => call(s, A, 'send_message', { session: a, to, body, priority, ...more });
+const send = (to, body, more = {}) => call(s, A, 'send_message', { session: a, to: [to].flat(), body, ...more });
 
 test('a session registers on its first prompt, not at startup', async () => {
   const sid = uuid(); assert.equal((await hook(s, B, { event: 'SessionStart', session_id: sid, source: 'startup' })).context, '');
   const x = await session(); assert.match(x.intro, new RegExp(`"${x.name}".*${x.me}`));
   assert.equal((await ev(x, 'UserPromptSubmit', { human: true })).context, '');
 });
-test('urgent wakes an idle session quickly; queued does not', async () => {
+test('every message wakes an idle session at once', async () => {
   const x = await session(); const l = await listen(s, B, x.sid);
   await until(async () => (await call(s, A, 'list_sessions', { session: a })).sessions.some((c) => c.name === x.name && c.presence === 'idle'));
-  await send(x.name, 'later'); await sleep(400); assert.equal(l.wakes.length, 0);
-  const t = Date.now(); const r = await send(x.name, 'now!', 'urgent'); assert.equal(r.recipients[0].presence, 'idle');
+  const t = Date.now(); const r = await send(x.name, 'now!'); assert.deepEqual([r.recipients[0].presence, r.recipients[0].arrives], ['idle', 'now']);
   assert.ok(await until(() => l.wakes.length === 1)); assert.ok(Date.now() - t < 1000);
-  assert.deepEqual([l.wakes[0].urgent, l.wakes[0].queued, l.wakes[0].from], [1, 1, 'alice']); assert.ok(!JSON.stringify(l.wakes).includes('now!'));
-  const d = await ev(x, 'UserPromptSubmit'); assert.ok(d.context.indexOf('now!') < d.context.indexOf('later')); assert.equal(d.ack.length, 2);
-  await ack(s, B, x.sid, d.ack); assert.equal((await ev(x, 'Stop')).context, ''); await sleep(300); assert.equal(l.wakes.length, 1); l.close();
+  assert.deepEqual([l.wakes[0].waiting, l.wakes[0].urgent, l.wakes[0].from], [1, 1, 'alice']); assert.ok(!JSON.stringify(l.wakes).includes('now!'));
+  const d = await ev(x, 'UserPromptSubmit'); assert.match(d.context, /now!/); await ack(s, B, x.sid, d.ack);
+  assert.equal((await ev(x, 'Stop')).context, ''); await sleep(300); assert.equal(l.wakes.length, 1); l.close();
+  assert.ok(await until(async () => /not connected/.test((await send(x.name, `gone ${uuid()}`)).recipients[0].arrives)), 'the sender is told when nobody is listening');
 });
-test('a busy session gets urgent between tools and queued at the end of the turn, with no wake', async () => {
+test('a busy session gets messages between tools, in order, with no wake', async () => {
   const x = await session(); const l = await listen(s, B, x.sid); await ev(x, 'UserPromptSubmit', { human: true });
-  await send(x.name, 'Q1'); await send(x.name, 'U1', 'urgent');
-  const p = await ev(x, 'PostToolBatch'); assert.ok(p.context.includes('U1') && !p.context.includes('Q1')); await ack(s, B, x.sid, p.ack);
-  const e = await ev(x, 'Stop'); assert.ok(e.context.includes('Q1')); await ack(s, B, x.sid, e.ack);
-  assert.equal(l.wakes.length, 0);
-  await send(x.name, 'U2', 'urgent'); await sleep(200); assert.equal(l.wakes.length, 0);
+  await send(x.name, 'M1'); await send(x.name, 'M2');
+  const p = await ev(x, 'PostToolBatch'); assert.ok(p.context.indexOf('M1') > 0 && p.context.indexOf('M1') < p.context.indexOf('M2')); await ack(s, B, x.sid, p.ack);
+  await send(x.name, 'M3'); const e = await ev(x, 'Stop'); assert.match(e.context, /M3/); await ack(s, B, x.sid, e.ack); assert.equal(l.wakes.length, 0);
+  await ev(x, 'UserPromptSubmit', { human: true }); await send(x.name, 'M4'); await sleep(200); assert.equal(l.wakes.length, 0);
   await ev(x, 'Interrupt'); assert.ok(await until(() => l.wakes.length === 1), 'wakes once the turn is interrupted'); l.close();
 });
 test('check_inbox waits, and a cursor confirms receipt', async () => {
@@ -48,17 +47,25 @@ test('check_inbox waits, and a cursor confirms receipt', async () => {
 });
 test('retries and repeats are sent once, even when concurrent', async () => {
   const x = await session(); const k = uuid();
-  const rs = await Promise.all(Array.from({ length: 8 }, () => send(x.name, 'once', 'queued', { idempotency_key: k })));
+  const rs = await Promise.all(Array.from({ length: 8 }, () => send(x.name, 'once', { idempotency_key: k })));
   assert.equal(rs.filter((r) => !r.duplicate).length, 1); assert.equal(new Set(rs.map((r) => r.id)).size, 1);
   await send(x.name, 'same'); assert.ok((await send(x.name, 'same')).duplicate);
   assert.equal((await call(s, B, 'check_inbox', { session: x.me })).messages.length, 2);
 });
-test('urgent room message with mentions wakes only those mentioned', async () => {
-  const x = await session(), y = await session(); const lx = await listen(s, B, x.sid), ly = await listen(s, B, y.sid);
-  const ops = (await room(s, a, 'ops', x.me, y.me)).room;
-  await call(s, A, 'send_message', { session: a, room: ops, body: 'look', priority: 'urgent', mentions: [x.name] });
-  assert.ok(await until(() => lx.wakes.length === 1)); await sleep(300); assert.equal(ly.wakes.length, 0);
-  assert.match((await ev(y, 'UserPromptSubmit')).context, /look/); lx.close(); ly.close();
+test('a room message wakes everyone; a targeted one reaches only those named', async () => {
+  const x = await session(), y = await session(), z = await session(); const ls = await Promise.all([x, y, z].map((q) => listen(s, B, q.sid)));
+  const ops = (await room(s, a, 'ops', x.me, y.me, z.me)).room; const go = (m) => call(s, A, 'send_message', { session: a, room: ops, ...m }); const read = (q, m) => call(s, B, 'read_messages', { session: q.me, ...m });
+  assert.equal((await go({ body: 'all hands' })).recipients.length, 3); assert.ok(await until(() => ls.every((l) => l.wakes.length === 1)));
+  for (const q of [x, y, z]) { const d = await ev(q, 'UserPromptSubmit'); assert.match(d.context, /all hands/); await ack(s, B, q.sid, d.ack); await ev(q, 'Stop'); }
+  const r = await go({ to: [x.name, y.name], body: 'just you two' }); assert.equal(r.recipients.length, 2);
+  assert.ok(await until(() => ls[0].wakes.length === 2 && ls[1].wakes.length === 2)); await sleep(300); assert.equal(ls[2].wakes.length, 1);
+  assert.match((await ev(x, 'UserPromptSubmit')).context, /just you two/); assert.equal((await ev(z, 'UserPromptSubmit')).context, '');
+  assert.ok(!JSON.stringify(await read(z, { room: ops })).includes('just you two')); assert.equal((await read(y, { with: 'alice' })).messages.at(-1).body, 'just you two');
+  const out = await session(); assert.match((await go({ to: [x.name, out.name], body: 'nope' })).error, /not in that room; nothing was sent/); ls.forEach((l) => l.close());
+});
+test('sessions opened before the update can still send the old way', async () => {
+  const x = await session(); const l = await listen(s, B, x.sid);
+  assert.ok((await call(s, A, 'send_message', { session: a, to: x.name, body: 'old style', priority: 'queued', mentions: [] })).id); assert.ok(await until(() => l.wakes.length === 1)); l.close();
 });
 test('/clear keeps identity, rooms and inbox', async () => {
   const x = await session(); await send(x.name, 'survives'); const sid2 = uuid();

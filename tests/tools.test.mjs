@@ -9,7 +9,7 @@ test('serves both the old handshake and the current protocol, with no sign-up', 
   const init = await post(`${s.url}/mcp`, null, { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 't', version: '1' } } });
   assert.equal(init.status, 200); assert.equal((await init.json()).result.serverInfo.name, 'switchboard');
   const list = await (await post(`${s.url}/mcp`, null, { jsonrpc: '2.0', id: 2, method: 'tools/list' }, { 'mcp-protocol-version': '2025-11-25' })).json();
-  assert.equal(list.result.tools.length, 12);
+  assert.equal(list.result.tools.length, 13);
   assert.equal((await post(`${s.url}/mcp`, null, { jsonrpc: '2.0', method: 'notifications/initialized' })).status, 202);
   assert.equal((await fetch(`${s.url}/mcp`, { headers: { accept: 'text/event-stream' } })).status, 405);
 });
@@ -64,6 +64,7 @@ test('pause and leave', async () => {
 test('names are unique, renamable and freed', async () => {
   const x = await call('register', { name: 'Alice' }); assert.equal(x.name, 'alice-2'); assert.match((await call('set_status', { session: x.session, name: 'bob' })).error, /taken/);
   assert.equal((await call('set_status', { session: x.session, name: 'zed' })).name, 'zed'); assert.equal((await call('register', { name: 'alice-2' })).name, 'alice-2');
+  assert.deepEqual(await call('rename_session', { session: x.session, name: 'Sam API' }), { name: 'sam-api', previous: 'zed' }); assert.match((await call('rename_session', { session: x.session, name: 'bob' })).error, /taken/);
 });
 test('direct messages are private to the two sessions and page correctly', async () => {
   const e = await register('eve'); await call('join_room', { session: e, token: R.token });
@@ -77,8 +78,8 @@ test('overlapping files are reported', async () => {
 });
 test('bad input gets a clear error, not a crash', async () => {
   for (const [args, re] of [
-    [{ body: '', to: 'alice' }, /empty/], [{ body: 'x' }, /exactly one/], [{ body: 'x', to: 'alice', room: 'r' }, /exactly one/], [{ body: 'x', to: 'nobody' }, /Reachable now: .*alice/], [{ body: 'x', to: 'bob' }, /own name/],
-    [{ body: 'x'.repeat(7000), to: 'alice' }, /limit is 6000/], [{ body: 'x', to: 'alice', priority: 'NOW' }, /priority/], [{ body: 'k ghp_' + 'a1'.repeat(18), to: 'alice' }, /secret/],
+    [{ body: '', to: 'alice' }, /empty/], [{ body: 'x' }, /set `room`/], [{ body: 'x', to: ['alice'], room: 'r' }, /not in a room/], [{ body: 'x', to: 'nobody' }, /Reachable now: .*alice/], [{ body: 'x', to: 'bob' }, /own name/],
+    [{ body: 'x'.repeat(7000), to: 'alice' }, /limit is 6000/], [{ body: 'k ghp_' + 'a1'.repeat(18), to: 'alice' }, /secret/],
     [{ body: `join ${R.token}`, to: 'alice' }, /secret/], [{ body: `my handle ${b}`, to: 'alice' }, /secret/], [{ body: 'x', to: 'alice', bogus: 1 }, /unknown field/],
   ]) assert.match((await call('send_message', { session: b, ...args })).error, re);
   await assert.rejects(call('nope', {}), /unknown tool/);
